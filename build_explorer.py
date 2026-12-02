@@ -22,8 +22,10 @@ from src import features, labels, nflverse_data as nd, prop_lines
 USE_SYNTHETIC = None        # None = real labels if they exist, else the synthetic test run
 EVIDENCE_PER_GAME = 5       # posts/videos shown per favorable or unfavorable game
 EVIDENCE_CHARS = 180        # text kept per item (the full text is in evidence.parquet)
-KEY_PLAYS_PER_GAME = 5
+KEY_PLAYS_PER_GAME = 6
 KEY_PLAY_ORDER = ["Game-winning TD", "On the game-winning field-goal drive",
+                  "Lost fumble", "Interception off his hands", "Interception thrown",
+                  "Interception off his receiver's hands (not charged to him)",
                   "Dropped pass in a clutch moment", "Biggest play", "Costliest play"]
 
 
@@ -35,7 +37,7 @@ def _clean_id(x):
 
 def _links(df):
     """Ids for outside links: PFR/ESPN game and player pages, Wikipedia titles, Reddit threads."""
-    seasons = sorted(df["season"].unique())
+    seasons = sorted(int(x) for x in df["season"].unique())
     sched = nd.load_schedules(seasons).drop_duplicates("game_id").set_index("game_id")
     ros = nd.load_rosters_weekly(seasons)[["gsis_id", "pfr_id", "espn_id"]].dropna(subset=["gsis_id"])
     ids = ros.groupby("gsis_id").last()
@@ -56,16 +58,25 @@ def _key_plays(df):
     if path.exists():
         kp = pd.read_parquet(path)
     else:
-        seasons = sorted(df["season"].unique())
+        seasons = sorted(int(x) for x in df["season"].unique())
         kp = features._clutch(nd.load_pbp(seasons), nd.load_ftn(seasons))[1]
     kp = kp.assign(order=kp["kind"].map({k: i for i, k in enumerate(KEY_PLAY_ORDER)}))
-    kp = kp.sort_values(["order", "play_id"]).groupby(["player_id", "game_id"]).head(KEY_PLAYS_PER_GAME)
+    kp = kp.sort_values(["order", "play_id"]).drop_duplicates(["player_id", "game_id", "play_id"])  # most specific label wins
+    kp = kp.groupby(["player_id", "game_id"]).head(KEY_PLAYS_PER_GAME)
     out = {}
     for (pid, gid), g in kp.sort_values("play_id").groupby(["player_id", "game_id"], sort=False):
         out[(pid, gid)] = [[k, None if pd.isna(q) else int(q), t or "", (d or "")[:240],
                             None if pd.isna(w) else round(float(w), 3)]
                            for k, q, t, d, w in zip(g["kind"], g["qtr"], g["time"], g["desc"], g["wpa"])]
     return out
+
+
+def _turnover_summary(t):
+    """[INTs charged to him, INTs off his hands, fumbles lost, INTs off his receivers' hands] or 0"""
+    num = lambda c: 0 if pd.isna(getattr(t, c, 0)) else int(getattr(t, c, 0) or 0)
+    off = num("ints_off_hands")
+    out = [max(num("passing_interceptions") - off, 0), num("drop_ints"), num("fumbles_lost"), off]
+    return out if any(out) else 0
 
 
 def _news(t):
@@ -176,7 +187,8 @@ def build(site=False, keep_text=False):
                          ([int(getattr(t, "gw_td", 0) or 0), int(getattr(t, "gw_drive", 0) or 0),
                            getattr(t, "gw_score_type", None) if isinstance(getattr(t, "gw_score_type", None), str) else None,
                            None if pd.isna(getattr(t, "clutch_drops", float("nan"))) else int(t.clutch_drops)]
-                          if (getattr(t, "gw_drive", 0) or 0) or (getattr(t, "clutch_drops", 0) or 0) > 0 else 0)])
+                          if (getattr(t, "gw_drive", 0) or 0) or (getattr(t, "clutch_drops", 0) or 0) > 0 else 0),
+                         _turnover_summary(t)])
         games[int(season)] = rows
 
     payload = {"players": player_list, "games": games, "gameMeta": game_list, "synthetic": bool(synthetic),
@@ -311,6 +323,14 @@ tr.selected { background: var(--grid); font-weight: 600; }
 .ev .txt { margin-top: 3px; }
 .ev a { color: var(--accent); }
 .small { font-size: 11px; color: var(--text-secondary); margin-top: 6px; }
+.filters2 { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: -4px 0 4px; font-size: 13px; }
+.filters2 > span.lead { color: var(--text-secondary); font-weight: 600; }
+.filters2 label { color: var(--text-secondary); display: inline-flex; gap: 6px; align-items: center; }
+.filters2 select.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.filter-help { font-size: 11.5px; color: var(--text-secondary); margin: 0 0 12px; }
+.filter-count { font-weight: 600; color: var(--text-primary); }
+.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.close { font-size: 12px; padding: 3px 8px; white-space: nowrap; }
 .credits { margin-top: 18px; font-size: 12px; color: var(--text-secondary); max-width: 1000px; line-height: 1.5; }
 .credits div + div { margin-top: 4px; }
 .credits b { color: var(--text-primary); font-weight: 600; }
@@ -356,6 +376,16 @@ tr.selected { background: var(--grid); font-weight: 600; }
     <button id="clear">Clear</button>
     <label>Color by <select id="colorBy"><option value="reaction">Public reaction</option><option value="lines">Lines beaten</option></select></label>
   </div>
+  <div class="filters2" role="group" aria-label="Show only">
+    <span class="lead">Show only</span>
+    <label>Efficiency <select data-filter="eff"><option value="">Any</option><option value="yes">Efficient</option><option value="no">Not efficient</option></select></label>
+    <label>Reaction <select data-filter="fav"><option value="">Any</option><option value="yes">Favorable</option><option value="no">Not favorable</option></select></label>
+    <label>Lines <select data-filter="lines"><option value="">Any</option><option value="yes">Usually beats them</option><option value="no">Usually misses</option></select></label>
+    <label>Fantasy <select data-filter="fant"><option value="">Any</option><option value="yes">Above expectations</option><option value="no">Below expectations</option></select></label>
+    <button id="resetFilters">Reset filters</button>
+    <span id="filterCount" class="filter-count"></span>
+  </div>
+  <p class="filter-help" id="filterHelp"></p>
 
   <div class="layout">
     <div class="card">
@@ -365,7 +395,7 @@ tr.selected { background: var(--grid); font-weight: 600; }
         <div class="zoom-ctl"><select id="zoomSpeed" aria-label="Zoom speed"><option value="0.5">Slow zoom</option><option value="1">Normal zoom</option><option value="2">Fast zoom</option></select><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomReset">Reset</button></div>
       </div>
       <div class="legend" id="legend"></div>
-      <div class="hint">Drag to pan. Two-finger scroll, pinch, or the mouse wheel to zoom (speed setting in the corner). Double-click to reset. Click a dot to see that player's games.</div>
+      <div class="hint">Drag to pan. Two-finger scroll, pinch, or the mouse wheel to zoom (speed setting in the corner). Double-click to reset. Click a dot to see that player's games; click empty space or press Esc to clear.</div>
     </div>
     <div class="card panel" id="panel" aria-live="polite"></div>
   </div>
@@ -394,7 +424,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
   const tip = document.getElementById("tip");
   const state = { season: null, view: "season", positions: new Set(POSITIONS), minGames: 6,
                   selected: null, filter: "", sortKey: "z", sortDir: -1, points: [], domain: null,
-                  colorBy: "reaction", openWeek: null };
+                  colorBy: "reaction", openWeek: null, autoZoomed: false,
+                  filters: { eff: "", fav: "", lines: "", fant: "" } };
   if (DATA.synthetic) document.getElementById("banner").hidden = false;
 
   // ---------- helpers
@@ -422,7 +453,7 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const beat = props ? props.filter(p => p[3] > 0).length : null, missed = props ? props.filter(p => p[3] < 0).length : null;
     return { pid: r[0], week: r[1], team: r[2], opp: r[3], ppr: r[4], exp: r[5], z: r[6], impact: r[7], label: r[8],
       newsFlag: r[9], snap: r[10], props, gl: r[12], tone: r[13], ev: r[14] || null,
-      meta: DATA.gameMeta[r[15]], news: r[16] || null, keys: r[17] || null, clutch: r[18] || null,
+      meta: DATA.gameMeta[r[15]], news: r[16] || null, keys: r[17] || null, clutch: r[18] || null, tov: r[19] || null,
       beat, nLines: props ? props.length : 0, netBeat: props ? beat - missed : null, ...score(r[12]) }; });
   function score(gl) {      // team score, opponent score and W/L from the margin and total points
     const [, margin, , pts] = gl || [];
@@ -443,6 +474,10 @@ tr.selected { background: var(--grid); font-weight: 600; }
       if (td) out.push(["\u2605 Game-winning TD", "clutch"]);
       else if (drive) out.push([`\u2605 Game-winning ${kind === "FG" ? "FG " : ""}drive`, "clutch"]);
       if (drops) out.push([`Clutch drop${drops > 1 ? "s" : ""} (${drops})`, "clutch miss"]); }
+    if (g.tov) { const [ints, offHands, fum] = g.tov;      // turnovers he was responsible for
+      if (ints) out.push([ints > 1 ? `${ints} INTs` : "INT thrown", "clutch miss"]);
+      if (offHands) out.push([offHands > 1 ? `${offHands} INTs off his hands` : "INT off his hands", "clutch miss"]);
+      if (fum) out.push([fum > 1 ? `${fum} lost fumbles` : "Lost fumble", "clutch miss"]); }
     return out;
   }
   const cache = {};
@@ -469,13 +504,29 @@ tr.selected { background: var(--grid); font-weight: 600; }
     }
     return (cache[s] = { games: g, avgs, byPid: new Map(avgs.map(a => [a.pid, a])) });
   }
+  // "Show only" filters; any combination. Each is "" (any), "yes" or "no".
+  // Season view tests his season averages; game view tests each game.
+  const FILTER_TESTS = {
+    eff:   { season: a => a.impact == null ? null : a.impact > 0,       game: g => g.impact == null ? null : g.impact > 0 },
+    fav:   { season: a => a.net == null ? null : a.net > 0,             game: g => g.label < 0 ? null : g.label === 1 },
+    lines: { season: a => a.beatShare == null ? null : a.beatShare > 0.5, game: g => g.netBeat == null ? null : g.netBeat > 0 },
+    fant:  { season: a => a.z == null ? null : a.z > 0,                 game: g => g.z == null ? null : g.z > 0 },
+  };
+  function passes(item, mode) {
+    for (const [k, want] of Object.entries(state.filters)) {
+      if (!want) continue;
+      const v = FILTER_TESTS[k][mode](item);
+      if (v == null || v !== (want === "yes")) return false;     // no data -> hidden while filtering
+    }
+    return true;
+  }
   function visibleAverages() {
     const d = seasonData(state.season);
-    return d.avgs.filter(a => state.positions.has(a.pos) && a.games >= state.minGames);
+    return d.avgs.filter(a => state.positions.has(a.pos) && a.games >= state.minGames && passes(a, "season"));
   }
   function visibleGames() {
     const d = seasonData(state.season);
-    return d.games.filter(g => state.positions.has(PLAYERS[g.pid][1]) && g.z != null && g.impact != null);
+    return d.games.filter(g => state.positions.has(PLAYERS[g.pid][1]) && g.z != null && g.impact != null && passes(g, "game"));
   }
 
   // ---------- controls
@@ -501,7 +552,31 @@ tr.selected { background: var(--grid); font-weight: 600; }
   search.addEventListener("keydown", e => { if (e.key === "Enter") {
     const m = seasonData(state.season).avgs.filter(a => a.name.toLowerCase().includes(state.filter));
     if (m.length) select(m[0].pid, true); } });
-  document.getElementById("clear").addEventListener("click", () => { search.value = ""; state.filter = ""; state.selected = null; refresh(false); });
+  document.getElementById("clear").addEventListener("click", () => deselect());
+  const filterSels = [...document.querySelectorAll("[data-filter]")];
+  function updateFilterUI() {
+    for (const sel of filterSels) sel.classList.toggle("active", !!sel.value);
+    const total = state.view === "season"
+      ? seasonData(state.season).avgs.filter(a => state.positions.has(a.pos) && a.games >= state.minGames).length
+      : seasonData(state.season).games.filter(g => state.positions.has(PLAYERS[g.pid][1]) && g.z != null && g.impact != null).length;
+    const shown = state.view === "season" ? visibleAverages().length : visibleGames().length;
+    const any = Object.values(state.filters).some(Boolean);
+    document.getElementById("filterCount").textContent = any ? `Showing ${shown} of ${total} ${state.view === "season" ? "players" : "games"}` : "";
+    document.getElementById("filterHelp").textContent = state.view === "season"
+      ? "Efficient = winning impact above average for his position. Favorable = more favorable than unfavorable reactions. Usually beats them = beat over half his lines. Above expectations = averaged more fantasy points than projected. All for the selected season."
+      : "Per game: efficient = winning impact above average; favorable = labeled favorable (not favorable = no reaction or unfavorable); usually beats them = beat more lines than he missed; above expectations = more fantasy points than projected.";
+  }
+  for (const sel of filterSels) sel.addEventListener("change", () => { state.filters[sel.dataset.filter] = sel.value; refresh(true); });
+  document.getElementById("resetFilters").addEventListener("click", () => {
+    for (const sel of filterSels) { sel.value = ""; state.filters[sel.dataset.filter] = ""; } refresh(true); });
+  // Deselect: click empty chart space, press Esc, or use the Clear / close buttons
+  function deselect() {
+    if (state.selected == null && !state.filter) return;
+    state.selected = null; state.openWeek = null; search.value = ""; state.filter = "";
+    if (state.autoZoomed) { state.domain = null; state.autoZoomed = false; }
+    refresh(false);
+  }
+  document.addEventListener("keydown", e => { if (e.key === "Escape") deselect(); });
   document.getElementById("colorBy").addEventListener("change", e => { state.colorBy = e.target.value; draw(); });
 
   // ---------- chart geometry
@@ -515,6 +590,30 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const xs = pts.map(p => p.z), ys = pts.map(p => p.impact);
     const pad = (lo, hi) => { const r = (hi - lo) || 1; return [lo - r * 0.08, hi + r * 0.08]; };
     return { x: pad(Math.min(...xs), Math.max(...xs)), y: pad(Math.min(...ys), Math.max(...ys)) };
+  }
+  // Zoom limits: you can zoom out to 1.25x the full view of the data (no further), zoom in up to
+  // 40x, and pan only until the data's edge (plus that same bit of room) reaches the edge of the chart.
+  const MAX_ZOOM_OUT = 1.25, MAX_ZOOM_IN = 40;
+  function limitBox() {          // everything that should stay reachable: the plotted points,
+    const box = fitDomain();     // plus the selected player's individual games
+    const a = state.selected != null ? seasonData(state.season).byPid.get(state.selected) : null;
+    if (a) for (const g of a.rows) { if (g.z == null || g.impact == null) continue;
+      box.x = [Math.min(box.x[0], g.z), Math.max(box.x[1], g.z)];
+      box.y = [Math.min(box.y[0], g.impact), Math.max(box.y[1], g.impact)]; }
+    return box;
+  }
+  function clampDomain(d) {
+    const box = limitBox(), out = {};
+    for (const k of ["x", "y"]) {
+      const full = box[k][1] - box[k][0], maxW = full * MAX_ZOOM_OUT, minW = full / MAX_ZOOM_IN;
+      const mid = (d[k][0] + d[k][1]) / 2, w = Math.min(Math.max(d[k][1] - d[k][0], minW), maxW);
+      let lo = mid - w / 2, hi = mid + w / 2;
+      const pad = (maxW - full) / 2, boxLo = box[k][0] - pad, boxHi = box[k][1] + pad;
+      if (lo < boxLo) { hi += boxLo - lo; lo = boxLo; }
+      if (hi > boxHi) { lo -= hi - boxHi; hi = boxHi; }
+      out[k] = [lo, hi];
+    }
+    return out;
   }
   const plotW = () => W - M.l - M.r, plotH = () => H - M.t - M.b;
   const sx = v => M.l + (v - state.domain.x[0]) / (state.domain.x[1] - state.domain.x[0]) * plotW();
@@ -652,17 +751,18 @@ tr.selected { background: var(--grid); font-weight: 600; }
     if (drag) { const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; canvas.classList.add("dragging"); tip.style.display = "none";
         const ux = (drag.d.x[1] - drag.d.x[0]) / plotW(), uy = (drag.d.y[1] - drag.d.y[0]) / plotH();
-        state.domain = { x: drag.d.x.map(v => v - dx * ux), y: drag.d.y.map(v => v + dy * uy) }; draw(); }
+        state.domain = clampDomain({ x: drag.d.x.map(v => v - dx * ux), y: drag.d.y.map(v => v + dy * uy) }); state.autoZoomed = false; draw(); }
       return; }
     const p = nearest(e.offsetX, e.offsetY); p ? showTip(p, e.offsetX, e.offsetY) : (tip.style.display = "none");
   });
   canvas.addEventListener("pointerup", e => { const wasDrag = drag && drag.moved; drag = null; canvas.classList.remove("dragging");
     if (!wasDrag) { const p = nearest(e.offsetX, e.offsetY);
-      if (p) select(p.d.pid, false, p.kind === "game" ? p.d.week : null); } });
+      if (p) select(p.d.pid, false, p.kind === "game" ? p.d.week : null);
+      else deselect(); } });        // clicking empty space clears the selection
   canvas.addEventListener("pointerleave", () => { tip.style.display = "none"; });
   canvas.addEventListener("dblclick", () => { state.domain = null; draw(); });
-  function zoomAt(px, py, f) { const cx = ix(px), cy = iy(py);
-    state.domain = { x: state.domain.x.map(v => cx + (v - cx) * f), y: state.domain.y.map(v => cy + (v - cy) * f) }; draw(); }
+  function zoomAt(px, py, f) { const cx = ix(px), cy = iy(py); state.autoZoomed = false;
+    state.domain = clampDomain({ x: state.domain.x.map(v => cx + (v - cx) * f), y: state.domain.y.map(v => cy + (v - cy) * f) }); draw(); }
   // Two-finger scroll / mouse wheel and trackpad pinch both zoom. Each step is capped, so fast
   // trackpad gestures don't jump; a pinch sends small steps (with ctrlKey) so it gets more per step.
   let zoomSpeed = 1;
@@ -691,7 +791,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
       const xs = [a.z, ...pts.map(r => r.z)], ys = [a.impact, ...pts.map(r => r.impact)];
       const span = (lo, hi, fl) => { const minW = (fl[1] - fl[0]) * 0.35, mid = (lo + hi) / 2, w = Math.max((hi - lo) * 1.25, minW);
         return [mid - w / 2, mid + w / 2]; };
-      state.domain = { x: span(Math.min(...xs), Math.max(...xs), full.x), y: span(Math.min(...ys), Math.max(...ys), full.y) }; }
+      state.domain = { x: span(Math.min(...xs), Math.max(...xs), full.x), y: span(Math.min(...ys), Math.max(...ys), full.y) };
+      state.autoZoomed = true; }
     draw(); renderPanel(); renderTable();
   }
 
@@ -730,7 +831,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
       for (const [kind, q, time, desc, wpa] of g.keys) {
         const it = el("div", { class: "play" });
         const gw = kind.startsWith("Game-winning") || kind.startsWith("On the game-winning");
-        it.appendChild(chip((gw ? "\u2605 " : "") + kind, gw || kind === "Biggest play" ? "good" : "bad"));
+        const cls = gw || kind === "Biggest play" ? "good" : kind.includes("not charged") ? "flat" : "bad";
+        it.appendChild(chip((gw ? "\u2605 " : "") + kind, cls));
         it.appendChild(el("span", { class: "when" }, `${q === 5 ? "OT" : q ? "Q" + q : ""} ${time}${wpa != null ? " \u00b7 win prob " + (wpa > 0 ? "+" : "") + Math.round(wpa * 100) + " pts" : ""}`));
         it.appendChild(el("div", { class: "desc" }, desc));
         box.appendChild(it);
@@ -783,7 +885,9 @@ tr.selected { background: var(--grid); font-weight: 600; }
       t.appendChild(tb); box.appendChild(t);
       box.appendChild(el("div", { class: "small" }, (DATA.sportsbookLines ? "† = sportsbook line; the rest are " : "Lines are ") +
         "pre-game estimates from his previous 6 games (rounded to .5), not sportsbook lines. " +
-        `He beat ${g.beat} of ${g.nLines}. Biggest swing = furthest from its line, in that stat's usual spread.`));
+        `He beat ${g.beat} of ${g.nLines}. Biggest swing = furthest from its line, in that stat's usual spread. ` +
+        (P[1] === "QB" ? "Turnovers count the other way (under is good); an interception that bounced off a receiver's hands goes on the receiver, not him."
+                       : "Turnovers (fumbles lost, interceptions off his hands) only show up as a line in games where he had one, so they count against him without padding his record.")));
     }
 
     // 3. why the reaction label came out the way it did
@@ -845,9 +949,13 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const panel = document.getElementById("panel"); panel.replaceChildren();
     const a = state.selected != null ? seasonData(state.season).byPid.get(state.selected) : null;
     if (!a) { panel.appendChild(el("h2", {}, "Pick a player"));
-      panel.appendChild(el("p", { class: "meta" }, "Search above, click a dot, or click a row in the table below. Then click any of his games to see his lines (over/under), the spread and total, and the posts behind the reaction."));
+      panel.appendChild(el("p", { class: "meta" }, "Search above, click a dot, or click a row in the table below. Then click any of his games to see his lines (over/under), the spread and total, and the posts behind the reaction. Click empty space on the chart or press Esc to clear."));
       return; }
-    panel.appendChild(el("h2", {}, a.name)); panel.appendChild(el("div", { class: "meta" }, `${a.pos} · ${a.team} · ${state.season} · ${a.games} games`));
+    const phead = el("div", { class: "panel-head" }), who = el("div");
+    who.appendChild(el("h2", {}, a.name)); who.appendChild(el("div", { class: "meta" }, `${a.pos} · ${a.team} · ${state.season} · ${a.games} games`));
+    const close = el("button", { class: "close", "aria-label": "Clear selection" }, "✕ Clear");
+    close.addEventListener("click", deselect);
+    phead.appendChild(who); phead.appendChild(close); panel.appendChild(phead);
     const stats = el("div", { class: "stats" });
     for (const [l, v] of [["Avg PPR", fmtPlain(a.ppr)], ["Fantasy surprise", fmt(a.z)], ["Winning impact", fmt(a.impact)],
                           ["Favorable", pct(a.fav)], ["Unfavorable", pct(a.unf)], ["Lines beaten", pct(a.beatShare)]]) {
@@ -924,8 +1032,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const names = document.getElementById("names"); names.replaceChildren();
     seasonData(state.season).avgs.map(a => a.name).sort().forEach(n => names.appendChild(el("option", { value: n })));
     if (state.selected != null && !seasonData(state.season).byPid.has(state.selected)) state.selected = null;
-    if (refit) state.domain = null;
-    draw(); renderPanel(); renderTable();
+    if (refit) { state.domain = null; state.autoZoomed = false; }
+    updateFilterUI(); draw(); renderPanel(); renderTable();
   }
   window.addEventListener("resize", resize);
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);

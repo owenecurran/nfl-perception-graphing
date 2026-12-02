@@ -64,7 +64,7 @@ Click any game (in the list or on the chart) to open it:
   once those collectors have run.
 - **Game lines:** the closing spread and total, and whether his team covered / the game went over.
 - **His lines:** each prop line, his actual number, and over or under. The stat furthest from its
-  line is highlighted as the biggest swing. Interceptions count the other way (under is good).
+  line is highlighted as the biggest swing. Turnovers count the other way (under is good).
 - **Reaction:** the attention spike, the tone counts, and the top posts and Shorts behind the label
   (with links once real data is collected).
 
@@ -132,9 +132,19 @@ score columns. Veteran rest days ("Not injury related") no longer count as injur
   So by default each line is a **pre-game estimate**: his average over the previous 6 games,
   shifted so lines went over about half the time in 2021-23 (books aim for 50/50), rounded to the
   nearest .5. It only uses earlier games, so it never peeks at the result.
-- **Only realistic markets get a line.** QB: passing yards, TDs, interceptions, completions,
+- **Only realistic markets get a line.** QB: passing yards, TDs, turnovers, completions,
   attempts, rushing yards. RB: rushing yards, carries, receptions, receiving yards, anytime TD.
   WR/TE: receptions, receiving yards, anytime TD. A market is skipped when he has too little volume.
+- **Turnovers go to whoever was responsible.** That means interceptions thrown, fumbles lost (charged
+  to the player who fumbled), and interceptions that bounced off a receiver's hands (FTN marks the
+  target as a drop). Those go on the receiver, not the QB.
+  - FTN starts in 2022, so in 2021 every interception stays on the QB.
+  - QBs get a normal turnover line.
+  - For RB/WR/TE, a turnover line appears only in games where they turned it over, so it counts
+    against them. Fumbles are rare enough that a two-sided line would almost always go under and
+    pad their "lines beaten".
+  - `drop_ints` (interceptions off his hands) is also an input to the impact model. On real data,
+    each one costs about 10 points of win probability.
 - **Real lines plug in.** Save them as `data/perception/prop_lines.csv` with columns
   `season, week, player_id, market, line` (market = a key in `MARKETS`). They replace the estimates
   and show with a † in the explorer.

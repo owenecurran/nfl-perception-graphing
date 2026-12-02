@@ -16,9 +16,10 @@ import config
 from src import nflverse_data as nd
 
 FANTASY = [
-    "fantasy_points_ppr", "passing_yards", "passing_tds", "passing_interceptions", "completions",
+    "fantasy_points_ppr", "passing_yards", "passing_tds", "completions",
     "attempts", "carries", "rushing_yards", "rushing_tds", "receptions", "targets",
-    "receiving_yards", "receiving_tds", "fumbles_lost",
+    "receiving_yards", "receiving_tds",
+    "turnovers",          # turnovers he was responsible for (see _turnovers)
 ]
 TRADITIONAL = ["passer_rating", "yards_per_attempt", "yards_per_carry", "yards_per_reception",
                "catch_rate"]
@@ -31,6 +32,8 @@ EFFICIENCY_CORE = [
     # clutch moments, defined from the clock and score (not from WPA), so the models can learn
     # how much more a game-winner or a late drop matters than an ordinary play
     "gw_td", "gw_drive", "clutch_drops",
+    # interceptions that bounced off his hands (FTN drop on the target; 2022+): a hidden cost
+    "drop_ints",
 ]
 EFFICIENCY = EFFICIENCY_CORE + ["epa_per_play", "success_rate", "clutch_epa"]
 CONTEXT = ["is_home", "prime_time", "team_implied", "team_spread", "team_win", "team_margin"]
@@ -214,10 +217,46 @@ def _clutch(pbp, ftn):
     return out.drop(columns=["gw_drive_plays"]), key_plays
 
 
+def _turnovers(pbp, ftn):
+    """Who was responsible for each turnover, per player-game, plus key plays.
+
+    Interception off a receiver's hands = FTN charted the target as a drop. That one goes on the
+    receiver (drop_ints), not the QB (ints_off_hands is subtracted from his interceptions).
+    Lost fumbles go to the player who fumbled. FTN starts in 2022, so for 2021 every interception
+    stays on the QB and drop_ints is missing.
+    """
+    p = pbp.copy()
+    if len(ftn):
+        f = ftn[["nflverse_game_id", "nflverse_play_id", "is_drop"]].rename(
+            columns={"nflverse_game_id": "game_id", "nflverse_play_id": "play_id"})
+        p = p.merge(f, on=["game_id", "play_id"], how="left")
+    else:
+        p["is_drop"] = np.nan
+    ints = p[p["interception"] == 1]
+    off_hands = ints[ints["is_drop"] == 1]
+    rec = off_hands.groupby(["game_id", "receiver_player_id"]).size().rename("drop_ints")
+    rec = rec.rename_axis(["game_id", "player_id"]).reset_index()
+    qb = off_hands.groupby(["game_id", "passer_player_id"]).size().rename("ints_off_hands")
+    qb = qb.rename_axis(["game_id", "player_id"]).reset_index()
+    out = rec.merge(qb, on=["game_id", "player_id"], how="outer")
+
+    def rows(df, kind, who):
+        return df.assign(kind=kind)[["game_id", "play_id", who, "kind", "qtr", "time", "desc", "wpa"]] \
+                 .rename(columns={who: "player_id"})
+    fum = p[(p["fumble_lost"] == 1) & p["fumbled_1_player_id"].notna()]
+    keys = pd.concat([
+        rows(fum, "Lost fumble", "fumbled_1_player_id"),
+        rows(ints[ints["is_drop"] != 1], "Interception thrown", "passer_player_id"),
+        rows(off_hands, "Interception off his hands", "receiver_player_id"),
+        rows(off_hands, "Interception off his receiver's hands (not charged to him)", "passer_player_id"),
+    ], ignore_index=True)
+    return out, keys
+
+
 def build_player_games(seasons=config.SEASONS):
     ps = nd.load_player_stats(seasons)
     keep = ["player_id", "player_display_name", "position", "team", "opponent_team", "season",
-            "week", "game_id"] + [c for c in FANTASY if c in ps.columns] + [
+            "week", "game_id"] + [c for c in FANTASY if c in ps.columns] + ["passing_interceptions",
             "passing_first_downs", "rushing_first_downs", "receiving_first_downs",
             "sack_fumbles_lost", "rushing_fumbles_lost", "receiving_fumbles_lost"]
     pg = ps[[c for c in keep if c in ps.columns]].copy()
@@ -249,6 +288,17 @@ def build_player_games(seasons=config.SEASONS):
     pg["clutch_epa"] = pg["clutch_epa"].fillna(0.0)
     charted = pg["season"] >= 2022                     # FTN drop charting starts in 2022
     pg["clutch_drops"] = pg["clutch_drops"].fillna(0).where(charted)
+
+    # Turnovers he was responsible for: interceptions thrown, minus ones that bounced off a
+    # receiver's hands, plus those that bounced off his own hands, plus fumbles he lost
+    tov, tov_keys = _turnovers(pbp, ftn)
+    pg = pg.merge(tov, on=["game_id", "player_id"], how="left")
+    pg["ints_off_hands"] = pg["ints_off_hands"].fillna(0)
+    pg["drop_ints"] = pg["drop_ints"].fillna(0).where(charted)
+    pg["turnovers"] = (pg["passing_interceptions"].fillna(0) - pg["ints_off_hands"]
+                       + pg["drop_ints"].fillna(0) + pg["fumbles_lost"])
+    key_plays = pd.concat([key_plays, tov_keys], ignore_index=True).drop_duplicates(
+        ["game_id", "player_id", "play_id", "kind"])
     key_plays.to_parquet(config.PROCESSED_DIR / "key_plays.parquet", index=False)
 
     # Pro Football Reference advanced stats (blocking context, bad throws)

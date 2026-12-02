@@ -20,6 +20,8 @@ PBP_COLUMNS = [
     "time", "quarter_seconds_remaining", "game_seconds_remaining", "score_differential",
     "score_differential_post", "td_team", "td_player_id", "fixed_drive", "fixed_drive_result",
     "field_goal_result",
+    # who fumbled (to charge lost fumbles to the right player)
+    "fumbled_1_player_id",
 ]
 
 
@@ -28,6 +30,7 @@ def _cached(name, seasons, loader, required=()):
     A cached file missing any `required` column (written by an older version) is re-downloaded."""
     frames = []
     for season in seasons:
+        season = int(season)     # nflreadpy rejects numpy integers (e.g. from df["season"].unique())
         path = config.RAW_DIR / f"{name}_{season}.parquet"
         if path.exists():
             df = pd.read_parquet(path)
@@ -63,7 +66,7 @@ def load_pbp(seasons=config.SEASONS):
     def loader(s):
         df = nfl.load_pbp([s]).to_pandas()
         return df[[c for c in PBP_COLUMNS if c in df.columns]]
-    return _regular_season(_cached("pbp", seasons, loader, required=["score_differential_post", "time"]))
+    return _regular_season(_cached("pbp", seasons, loader, required=["score_differential_post", "time", "fumbled_1_player_id"]))
 
 
 def load_schedules(seasons=config.SEASONS):

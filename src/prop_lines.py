@@ -22,7 +22,7 @@ Game lines (spread and total) are real closing lines from nflverse schedules.
 Outputs
   data/processed/prop_lines.parquet   one row per player-game-market:
       player_id, season, week, game_id, market, label, line, actual, expected, result,
-      beat (+1 good for the player, -1 bad; interceptions count the other way), gap_z,
+      beat (+1 good for the player, -1 bad; turnovers count the other way), gap_z,
       biggest (largest |gap_z| that game, yes/no TD market excluded), line_source
   add_prop_summary(pg) adds per-game columns: props_over, props_under, props_beat,
       props_missed, net_beat,
@@ -40,7 +40,8 @@ PRIOR_GAMES, MIN_PRIOR = 6, 3
 MARKETS = {
     "pass_yds": ("Passing yards", "passing_yards", {"QB"}, "attempts", 15),
     "pass_tds": ("Passing TDs", "passing_tds", {"QB"}, "attempts", 15),
-    "pass_ints": ("Interceptions", "passing_interceptions", {"QB"}, "attempts", 15),
+    # QB: a normal line. RB/WR/TE: shown only when they had one (see ONE_SIDED below)
+    "turnovers": ("Turnovers", "turnovers", {"QB", "RB", "WR", "TE"}, "attempts", 15),
     "completions": ("Completions", "completions", {"QB"}, "attempts", 15),
     "pass_att": ("Pass attempts", "attempts", {"QB"}, "attempts", 15),
     "rush_yds": ("Rushing yards", "rushing_yards", {"QB", "RB", "WR"}, "rushing_yards", 12),
@@ -49,7 +50,11 @@ MARKETS = {
     "rec_yds": ("Receiving yards", "receiving_yards", {"RB", "WR", "TE"}, "receiving_yards", 12),
     "anytime_td": ("Anytime TD", "any_td", {"RB", "WR", "TE"}, "touches", 3),
 }
-LOWER_IS_BETTER = {"pass_ints"}      # going over an interception line is bad for the player
+LOWER_IS_BETTER = {"turnovers"}      # going over a turnover line is bad for the player
+# Skill players turn it over so rarely that a two-sided line would almost always go under and
+# pad their "lines beaten". So for them a turnover only counts against them: a 0.5 line that
+# appears in games where they had one (a fumble lost or an interception off their hands).
+ONE_SIDED = {("turnovers", "RB"), ("turnovers", "WR"), ("turnovers", "TE")}
 SPORTSBOOK_CSV = config.PERCEPTION_DIR / "prop_lines.csv"
 
 
@@ -61,6 +66,9 @@ def _prior_mean(df, col):
 def build(pg, save=True):
     """Long table of lines and results. pg: the player-game table (needs the stat columns)."""
     keys = ["player_id", "season", "week", "game_id", "position"]
+    if "turnovers" not in pg:             # labeled files from before turnovers were added
+        pg = pg.assign(turnovers=pg["passing_interceptions"].fillna(0) + pg["fumbles_lost"].fillna(0))
+    one_sided = pg["position"].isin({pos for _, pos in ONE_SIDED})
     stats = sorted(({m[1] for m in MARKETS.values()} | {m[3] for m in MARKETS.values()})
                    - {"any_td", "touches"})
     d = pg[keys + stats + ["rushing_tds", "receiving_tds", "targets"]].copy()
@@ -79,11 +87,15 @@ def build(pg, save=True):
         part["actual"] = d.loc[m, stat]
         part["expected"] = prior[stat][m]
         part["offered"] = (prior[vol][m] >= min_vol) & part["expected"].notna()
+        skill = one_sided[m] if key == "turnovers" else pd.Series(False, index=part.index)
+        part.loc[skill, "offered"] = part.loc[skill, "actual"] >= 1    # skill turnovers: only when it happened
         if key != "anytime_td":   # per-position shift, fit on training seasons only
-            fit = part["offered"] & part["season"].isin(config.TRAIN_SEASONS)
+            fit = part["offered"] & part["season"].isin(config.TRAIN_SEASONS) & ~skill
             shift = (part["actual"] - part["expected"])[fit].groupby(part["position"][fit]).median()
             part["expected"] = (part["expected"] + part["position"].map(shift).fillna(0)).clip(lower=0)
         part["line"] = 0.5 if key == "anytime_td" else np.floor(part["expected"]) + 0.5
+        if key == "turnovers":
+            part.loc[one_sided[m], "line"] = 0.5
         parts.append(part)
     long = pd.concat(parts, ignore_index=True)
     long["line_source"] = "estimate"
@@ -98,6 +110,8 @@ def build(pg, save=True):
         long.loc[has, "offered"] = True
         long = long.drop(columns="book_line")
         print(f"    prop lines: {has.sum()} sportsbook lines loaded from {SPORTSBOOK_CSV.name}")
+    # spread used for "biggest swing": skill-player turnovers measured against all their games
+    pool = long[long["offered"] | (long["market"] == "turnovers")]
     long = long[long["offered"]].drop(columns="offered")
 
     long["result"] = np.select([long["actual"] > long["line"], long["actual"] < long["line"]],
@@ -107,7 +121,7 @@ def build(pg, save=True):
                              np.where(long["result"] == "over", 1, -1) * sign)   # +1 good for him
     # How big the miss or beat was, in units of that stat's usual spread for the position,
     # measured on the training seasons so later seasons don't set their own scale.
-    train = long[long["season"].isin(config.TRAIN_SEASONS)]
+    train = pool[pool["season"].isin(config.TRAIN_SEASONS)]
     sd = (train["actual"] - train["expected"]).groupby([train["position"], train["market"]]).std()
     scale = long.set_index(["position", "market"]).index.map(sd).to_numpy(dtype=float)
     long["gap_z"] = (long["actual"] - long["line"]) / np.where(scale > 0, scale, np.nan)
@@ -121,7 +135,7 @@ def build(pg, save=True):
 
 
 def _game_lines(pg):
-    s = nd.load_schedules(sorted(pg["season"].unique()))
+    s = nd.load_schedules(sorted(int(x) for x in pg["season"].unique()))
     s = s[["game_id", "total_line", "home_score", "away_score"]].copy()
     s["total_points"] = s["home_score"] + s["away_score"]
     return s[["game_id", "total_line", "total_points"]].drop_duplicates("game_id")
