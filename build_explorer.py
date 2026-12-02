@@ -7,7 +7,8 @@
 Pick a season, search for a player, drag to pan, Ctrl+scroll (or pinch, or the +/- buttons) to
 zoom, hover for details, click a dot or a table row to see that player's games. Click a game
 to see his lines for it (over/under, biggest swing highlighted), the spread and total, and the
-posts and videos behind its reaction label. Everything is embedded in the one file (no server,
+posts and videos behind its reaction label. On a phone: tap a dot, pinch with two fingers to
+zoom and pan (one finger scrolls the page). Everything is embedded in the one file (no server,
 no internet needed), so you can also send the file to someone.
 """
 import json
@@ -240,6 +241,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   }
 }
 * { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body { margin: 0; }
 .viz-root { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--page);
   color: var(--text-primary); min-height: 100vh; padding: 20px 24px 40px; }
@@ -261,27 +263,30 @@ button:hover { border-color: var(--text-secondary); }
 .pos-toggle label { border: 1px solid var(--axis); border-radius: 6px; padding: 4px 8px; color: var(--text-primary); cursor: pointer; }
 .pos-toggle input { margin: 0; }
 .layout { display: grid; grid-template-columns: minmax(0, 1fr) 470px; gap: 16px; align-items: start; }
-@media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .layout { grid-template-columns: minmax(0, 1fr); } }
 .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
 .chart-wrap { position: relative; }
 .zoom-ctl { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; }
 .zoom-ctl button { min-width: 30px; height: 30px; padding: 0 8px; font-size: 15px; line-height: 1; }
 .zoom-ctl select { height: 30px; padding: 0 6px; }
-canvas { display: block; width: 100%; height: 620px; cursor: grab; touch-action: none; }
+/* pan-x pan-y: one finger scrolls the page past the chart; two-finger pinches are handled in script */
+canvas { display: block; width: 100%; height: 620px; cursor: grab; touch-action: pan-x pan-y;
+  -webkit-tap-highlight-color: transparent; }
 canvas.dragging { cursor: grabbing; }
 .legend { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
 .key { display: inline-flex; align-items: center; gap: 6px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 .gradient { width: 120px; height: 8px; border-radius: 4px; display: inline-block; }
 .hint { font-size: 12px; color: var(--text-secondary); }
+.legend + .hint { margin-top: 6px; }
 .tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
   border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.12);
-  display: none; min-width: 170px; z-index: 5; }
+  display: none; min-width: 170px; max-width: min(320px, calc(100% - 8px)); z-index: 5; }
 .tooltip .name { font-weight: 600; font-size: 13px; }
 .tooltip .meta { color: var(--text-secondary); margin-bottom: 6px; }
 .tooltip .row { display: flex; justify-content: space-between; gap: 12px; }
 .tooltip .row span:first-child { color: var(--text-secondary); }
-.tooltip .row span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tooltip .row span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
 .panel h2 { font-size: 16px; margin: 0 0 2px; }
 .panel .meta { color: var(--text-secondary); font-size: 13px; margin-bottom: 10px; }
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
@@ -298,11 +303,16 @@ th { color: var(--text-secondary); font-weight: 600; position: sticky; top: 0; b
 tbody tr { cursor: pointer; }
 tbody tr:hover, tbody tr:focus { background: var(--grid); outline: none; }
 tr.selected { background: var(--grid); font-weight: 600; }
+/* player column stays put while the wide table scrolls sideways (phones) */
+#table th:first-child, #table td:first-child { position: sticky; left: 0; background: var(--surface-1); }
+#table th { z-index: 1; }
+#table th:first-child { z-index: 2; }
+#table tbody tr:hover td:first-child, #table tbody tr:focus td:first-child, #table tr.selected td:first-child { background: var(--grid); }
 .react { display: inline-flex; align-items: center; gap: 5px; }
 .games-list tbody tr.open { background: var(--grid); }
 .games-list tr.detail { cursor: default; background: transparent !important; }
 .games-list tr.detail > td { white-space: normal; text-align: left; padding: 4px 4px 14px; }
-.detail-box { border-left: 3px solid var(--accent); padding: 2px 0 2px 10px; }
+.detail-box { border-left: 3px solid var(--accent); padding: 2px 0 2px 10px; overflow-wrap: anywhere; }
 .sec { font-size: 12px; font-weight: 600; margin: 10px 0 4px; }
 .sec:first-child { margin-top: 2px; }
 .kv { display: grid; grid-template-columns: 64px 1fr auto; gap: 4px 8px; align-items: center; font-size: 12px; }
@@ -354,6 +364,56 @@ tr.selected { background: var(--grid); font-weight: 600; }
 .play .desc { margin-top: 2px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11px; }
 .links { display: grid; grid-template-columns: 1fr; gap: 3px; font-size: 12px; }
 .links a { color: var(--accent); }
+.touch-only { display: none; }
+
+/* ---------- touch screens: bigger tap targets, 16px inputs (stops iOS zooming in on focus) */
+@media (pointer: coarse) {
+  select, input[type=search] { font-size: 16px; min-height: 38px; }
+  button { font-size: 14px; min-height: 38px; }
+  .pos-toggle label { padding: 8px 10px; }
+  .zoom-ctl button { min-width: 40px; height: 38px; }
+  .close { min-height: 32px; }
+}
+@media (hover: none) and (pointer: coarse) {
+  .touch-only { display: inline; }
+  .mouse-only, #zoomSpeed { display: none; }     /* zoom speed only affects the mouse wheel */
+}
+/* short landscape phones: keep the whole chart on screen */
+@media (max-height: 520px) and (pointer: coarse) { canvas { height: max(280px, 88vh); } }
+
+/* ---------- phones */
+@media (max-width: 700px) {
+  .viz-root { padding: 14px 12px 32px; }
+  h1 { font-size: 18px; }
+  .card { padding: 10px; }
+  .layout { gap: 12px; }
+  .table-card { margin-top: 12px; }
+  /* filters as a compact grid: season | min games | color by, then view, positions, search */
+  .filters { display: grid; grid-template-columns: 1fr 1fr 1.6fr; gap: 10px; align-items: end; }
+  .filters > label { flex-direction: column; align-items: stretch; gap: 3px; }
+  .filters > label select, .filters > label input { width: 100%; min-width: 0; }
+  .filters .f-season { order: 1; }
+  .filters .f-min { order: 2; }
+  .filters .f-color { order: 3; }
+  .filters .seg { order: 4; grid-column: 1 / -1; justify-self: start; }
+  .filters .pos-toggle { order: 5; grid-column: 1 / -1; }
+  .filters .find { order: 6; grid-column: 1 / 3; }
+  .filters #clear { order: 7; justify-self: start; }
+  .filters2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin: 0 0 6px; }
+  .filters2 > span.lead, .filters2 > .filter-count { grid-column: 1 / -1; }
+  .filters2 label { flex-direction: column; align-items: stretch; gap: 3px; }
+  .filters2 select { width: 100%; }
+  .filters2 button { justify-self: start; }
+  canvas { height: clamp(320px, 105vw, 72vh); }
+  .zoom-ctl { position: static; justify-content: flex-end; margin-bottom: 6px; }
+  .stats { gap: 6px; }
+  .stat .v { font-size: 15px; }
+  .table-x { overflow-x: auto; }
+  .games-list .react-txt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .games-list td, .games-list th { padding: 4px 3px; }
+  .lines-table td.l { white-space: normal; }
+  .lines-table .tag { display: block; margin-left: 0; }
+}
 </style>
 </head>
 <body>
@@ -365,17 +425,17 @@ tr.selected { background: var(--grid); font-weight: 600; }
   <div id="banner" class="banner" hidden>SYNTHETIC TEST DATA: reaction colors, posts and off-field flags come from fake perception data and mean nothing. Positions, lines, injuries, trades, key plays and links are real nflverse data.</div>
 
   <div class="filters" role="group" aria-label="Filters">
-    <label>Season <select id="season"></select></label>
+    <label class="f-season">Season <select id="season"></select></label>
     <span class="seg" role="group" aria-label="View">
       <button id="viewSeason" aria-pressed="true">Season averages</button>
       <button id="viewGames" aria-pressed="false">Individual games</button>
     </span>
     <span class="pos-toggle" id="positions" aria-label="Positions"></span>
-    <label>Min games <select id="minGames"><option>1</option><option>3</option><option selected>6</option><option>10</option></select></label>
-    <label>Find a player <input id="search" type="search" list="names" placeholder="Type a name..." autocomplete="off"></label>
+    <label class="f-min">Min games <select id="minGames"><option>1</option><option>3</option><option selected>6</option><option>10</option></select></label>
+    <label class="find">Find a player <input id="search" type="search" list="names" placeholder="Type a name..." autocomplete="off"></label>
     <datalist id="names"></datalist>
     <button id="clear">Clear</button>
-    <label>Color by <select id="colorBy"><option value="reaction">Public reaction</option><option value="lines">Lines beaten</option></select></label>
+    <label class="f-color">Color by <select id="colorBy"><option value="reaction">Public reaction</option><option value="lines">Lines beaten</option></select></label>
   </div>
   <div class="filters2" role="group" aria-label="Show only">
     <span class="lead">Show only</span>
@@ -391,12 +451,12 @@ tr.selected { background: var(--grid); font-weight: 600; }
   <div class="layout">
     <div class="card">
       <div class="chart-wrap">
+        <div class="zoom-ctl"><select id="zoomSpeed" aria-label="Zoom speed"><option value="0.5">Slow zoom</option><option value="1">Normal zoom</option><option value="2">Fast zoom</option></select><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomReset">Reset</button></div>
         <canvas id="chart" role="img" aria-label="Scatter plot of fantasy surprise against winning impact"></canvas>
         <div id="tip" class="tooltip" role="status"></div>
-        <div class="zoom-ctl"><select id="zoomSpeed" aria-label="Zoom speed"><option value="0.5">Slow zoom</option><option value="1">Normal zoom</option><option value="2">Fast zoom</option></select><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomReset">Reset</button></div>
       </div>
       <div class="legend" id="legend"></div>
-      <div class="hint">Drag to pan. Two-finger scroll, pinch, or the mouse wheel to zoom (speed setting in the corner). Double-click to reset. Click a dot to see that player's games; click empty space or press Esc to clear.</div>
+      <div class="hint"><span class="mouse-only">Drag to pan. Two-finger scroll, pinch, or the mouse wheel to zoom (speed setting in the corner). Double-click to reset. Click a dot to see that player's games; click empty space or press Esc to clear.</span><span class="touch-only">Tap a dot to see that player's games. Pinch with two fingers to zoom and move the chart (one finger scrolls the page), or use the + / − buttons. Tap empty space to clear.</span></div>
     </div>
     <div class="card panel" id="panel" aria-live="polite"></div>
   </div>
@@ -550,9 +610,11 @@ tr.selected { background: var(--grid); font-weight: 600; }
   search.addEventListener("input", () => { state.filter = search.value.trim().toLowerCase(); renderTable();
     const exact = seasonData(state.season).avgs.find(a => a.name.toLowerCase() === state.filter);
     if (exact) select(exact.pid, true); });
+  const coarse = window.matchMedia("(pointer: coarse)");
   search.addEventListener("keydown", e => { if (e.key === "Enter") {
     const m = seasonData(state.season).avgs.filter(a => a.name.toLowerCase().includes(state.filter));
-    if (m.length) select(m[0].pid, true); } });
+    if (m.length) select(m[0].pid, true);
+    if (coarse.matches) search.blur(); } });        // close the on-screen keyboard so the chart shows
   document.getElementById("clear").addEventListener("click", () => deselect());
   const filterSels = [...document.querySelectorAll("[data-filter]")];
   function updateFilterUI() {
@@ -582,9 +644,10 @@ tr.selected { background: var(--grid); font-weight: 600; }
 
   // ---------- chart geometry
   const M = { l: 58, r: 18, t: 18, b: 48 };
-  let W = 0, H = 0, dpr = 1;
+  let W = 0, H = 0, dpr = 1, narrow = false;      // narrow = phone-width chart: tighter margins, shorter labels
   function resize() { dpr = window.devicePixelRatio || 1; const rect = canvas.getBoundingClientRect();
-    W = rect.width; H = rect.height; canvas.width = W * dpr; canvas.height = H * dpr; draw(); }
+    W = rect.width; H = rect.height; canvas.width = W * dpr; canvas.height = H * dpr;
+    narrow = W < 560; M.l = narrow ? 46 : 58; M.r = narrow ? 10 : 18; M.b = narrow ? 42 : 48; draw(); }
   function fitDomain() {
     const pts = state.view === "season" ? visibleAverages() : visibleGames();
     if (!pts.length) return { x: [-2, 2], y: [-2, 2] };
@@ -630,11 +693,11 @@ tr.selected { background: var(--grid); font-weight: 600; }
     if (!state.domain) state.domain = fitDomain();
     const c = ctx; c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
     const surface = cssVar("--surface-1"), ink = cssVar("--text-primary"), ink2 = cssVar("--text-secondary");
-    c.font = "12px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    c.font = `${narrow ? 11 : 12}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
     // grid + ticks
     c.strokeStyle = cssVar("--grid"); c.lineWidth = 1; c.fillStyle = ink2;
     c.textAlign = "center"; c.textBaseline = "top";
-    for (const t of ticks(...state.domain.x)) { const x = Math.round(sx(t)) + 0.5;
+    for (const t of ticks(...state.domain.x, narrow ? 4 : 6)) { const x = Math.round(sx(t)) + 0.5;
       c.beginPath(); c.moveTo(x, M.t); c.lineTo(x, M.t + plotH()); c.stroke(); c.fillText(t.toFixed(1), x, M.t + plotH() + 6); }
     c.textAlign = "right"; c.textBaseline = "middle";
     for (const t of ticks(...state.domain.y)) { const y = Math.round(sy(t)) + 0.5;
@@ -645,11 +708,14 @@ tr.selected { background: var(--grid); font-weight: 600; }
     if (state.domain.y[0] < 0 && state.domain.y[1] > 0) { const y = Math.round(sy(0)) + 0.5; c.beginPath(); c.moveTo(M.l, y); c.lineTo(M.l + plotW(), y); c.stroke(); }
     // axis titles + quadrant names
     c.fillStyle = ink2; c.textAlign = "center"; c.textBaseline = "bottom";
-    c.fillText("Fantasy surprise (z): below expected  ←  →  above expected", M.l + plotW() / 2, H - 4);
-    c.save(); c.translate(14, M.t + plotH() / 2); c.rotate(-Math.PI / 2); c.textBaseline = "middle";
+    c.fillText(narrow ? "Fantasy surprise (z): below  ←  →  above" : "Fantasy surprise (z): below expected  ←  →  above expected",
+               M.l + plotW() / 2, H - 4);
+    c.save(); c.translate(narrow ? 11 : 14, M.t + plotH() / 2); c.rotate(-Math.PI / 2); c.textBaseline = "middle";
     c.fillText("Winning impact (z): less  ←  →  more", 0, 0); c.restore();
-    c.textAlign = "left"; c.textBaseline = "top"; c.fillText("Efficient, below-expected points", M.l + 8, M.t + 6);
-    c.textAlign = "right"; c.textBaseline = "bottom"; c.fillText("Above-expected points, less efficient", M.l + plotW() - 8, M.t + plotH() - 6);
+    c.textAlign = "left"; c.textBaseline = "top";
+    c.fillText(narrow ? "Efficient, below expected" : "Efficient, below-expected points", M.l + 8, M.t + 6);
+    c.textAlign = "right"; c.textBaseline = "bottom";
+    c.fillText(narrow ? "Above expected, less efficient" : "Above-expected points, less efficient", M.l + plotW() - 8, M.t + plotH() - 6);
 
     c.save(); c.beginPath(); c.rect(M.l, M.t, plotW(), plotH()); c.clip();
     const sel = state.selected;
@@ -685,7 +751,7 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const boxes = [];      // placed label rectangles, so labels never overprint each other
     const labelAt = (name, x, y, force = false) => {
       if (x < M.l || x > M.l + plotW() || y < M.t || y > M.t + plotH()) return false;
-      const w = c.measureText(name).width, right = x > M.l + plotW() * 0.8;
+      const w = c.measureText(name).width, right = x > M.l + plotW() * 0.8 || x + 9 + w > M.l + plotW();
       const bx = right ? x - 9 - w : x + 9, by = y - 18, box = [bx - 2, by - 2, bx + w + 2, by + 16];
       if (!force && boxes.some(b => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) return false;
       boxes.push(box); c.textAlign = right ? "right" : "left"; c.fillText(name, x + (right ? -9 : 9), y - 4); return true; };
@@ -741,14 +807,21 @@ tr.selected { background: var(--grid); font-weight: 600; }
         const big = g.props.find(q => q[4]); if (big) row("Biggest swing", `${MARKETS[big[0]][1]} ${big[2] > big[1] ? "over" : "under"}`); }
       if (g.wl) row("Result", `${g.wl} ${g.ts}\u2013${g.os}`);
       const tags = newsTags(g); if (tags.length) row("This week", tags.map(t => t[0]).join(", ")); }
-    tip.style.display = "block";
-    const wrap = canvas.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
-    tip.style.left = Math.min(px + 14, wrap.width - tw - 4) + "px"; tip.style.top = Math.max(4, py - th - 10) + "px";
+    tip.style.left = "0px"; tip.style.display = "block";     // measure at full width, then place it
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    const left = Math.max(4, Math.min(px + 14, W - tw - 4));
+    const top = py - th - 10 >= 4 ? py - th - 10 : Math.max(4, Math.min(py + 16, H - th - 4));   // above, else below
+    // offsets: on phones the zoom buttons sit above the canvas, inside the same box as the tooltip
+    tip.style.left = canvas.offsetLeft + left + "px"; tip.style.top = canvas.offsetTop + top + "px";
   }
+  // Mouse and pen: drag to pan, hover for details. Touch is handled separately below, so one finger
+  // can still scroll the page past the chart.
   let drag = null;
-  canvas.addEventListener("pointerdown", e => { drag = { x: e.offsetX, y: e.offsetY, d: JSON.parse(JSON.stringify(state.domain)), moved: false };
+  canvas.addEventListener("pointerdown", e => { if (e.pointerType === "touch") return;
+    drag = { x: e.offsetX, y: e.offsetY, d: JSON.parse(JSON.stringify(state.domain)), moved: false };
     canvas.setPointerCapture(e.pointerId); });
   canvas.addEventListener("pointermove", e => {
+    if (e.pointerType === "touch") return;
     if (drag) { const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; canvas.classList.add("dragging"); tip.style.display = "none";
         const ux = (drag.d.x[1] - drag.d.x[0]) / plotW(), uy = (drag.d.y[1] - drag.d.y[0]) / plotH();
@@ -756,11 +829,49 @@ tr.selected { background: var(--grid); font-weight: 600; }
       return; }
     const p = nearest(e.offsetX, e.offsetY); p ? showTip(p, e.offsetX, e.offsetY) : (tip.style.display = "none");
   });
-  canvas.addEventListener("pointerup", e => { const wasDrag = drag && drag.moved; drag = null; canvas.classList.remove("dragging");
+  canvas.addEventListener("pointerup", e => { if (e.pointerType === "touch") return;
+    const wasDrag = drag && drag.moved; drag = null; canvas.classList.remove("dragging");
     if (!wasDrag) { const p = nearest(e.offsetX, e.offsetY);
       if (p) select(p.d.pid, false, p.kind === "game" ? p.d.week : null);
       else deselect(); } });        // clicking empty space clears the selection
-  canvas.addEventListener("pointerleave", () => { tip.style.display = "none"; });
+  canvas.addEventListener("pointerleave", e => { if (e.pointerType !== "touch") tip.style.display = "none"; });
+
+  // Touch: tap a dot to select it (and see its details), tap empty space to clear. One finger
+  // scrolls the page as usual; two fingers pinch to zoom and drag to pan.
+  let touch = null;
+  const tpos = t => { const r = canvas.getBoundingClientRect(); return { x: t.clientX - r.left, y: t.clientY - r.top }; };
+  const stop = e => { if (e.cancelable) e.preventDefault(); };
+  function pinchStart(e) { const a = tpos(e.touches[0]), b = tpos(e.touches[1]);
+    touch = { pinch: true, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+              d: JSON.parse(JSON.stringify(state.domain)) }; }
+  canvas.addEventListener("touchstart", e => {
+    tip.style.display = "none";
+    if (e.touches.length === 1 && !(touch && touch.pinch)) { const p = tpos(e.touches[0]); touch = { tap: true, x: p.x, y: p.y }; }
+    else if (e.touches.length === 2) { stop(e); pinchStart(e); }
+  }, { passive: false });
+  canvas.addEventListener("touchmove", e => {
+    if (!touch) return;
+    if (touch.pinch) { stop(e);
+      if (e.touches.length !== 2) return;
+      const a = tpos(e.touches[0]), b = tpos(e.touches[1]), d0 = touch.d;
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, f = touch.dist / (Math.hypot(a.x - b.x, a.y - b.y) || 1);
+      const w = (d0.x[1] - d0.x[0]) * f, h = (d0.y[1] - d0.y[0]) * f;
+      // the spot that started between the fingers stays between them as they move and spread
+      const cx = d0.x[0] + (touch.mid.x - M.l) / plotW() * (d0.x[1] - d0.x[0]);
+      const cy = d0.y[0] + (M.t + plotH() - touch.mid.y) / plotH() * (d0.y[1] - d0.y[0]);
+      const x0 = cx - (mid.x - M.l) / plotW() * w, y0 = cy - (M.t + plotH() - mid.y) / plotH() * h;
+      state.domain = clampDomain({ x: [x0, x0 + w], y: [y0, y0 + h] }); state.autoZoomed = false; draw();
+    } else if (touch.tap) { const p = tpos(e.touches[0]);
+      if (Math.hypot(p.x - touch.x, p.y - touch.y) > 10) touch.tap = false; }    // a scroll, not a tap
+  }, { passive: false });
+  canvas.addEventListener("touchend", e => {
+    if (!touch || e.touches.length) return;
+    if (touch.tap) { const p = nearest(touch.x, touch.y);
+      if (p) { select(p.d.pid, false, p.kind === "game" ? p.d.week : null); showTip(p, p.x, p.y); }
+      else deselect(); }
+    touch = null;
+  });
+  canvas.addEventListener("touchcancel", () => { touch = null; });
   canvas.addEventListener("dblclick", () => { state.domain = null; draw(); });
   function zoomAt(px, py, f) { const cx = ix(px), cy = iy(py); state.autoZoomed = false;
     state.domain = clampDomain({ x: state.domain.x.map(v => cx + (v - cx) * f), y: state.domain.y.map(v => cy + (v - cy) * f) }); draw(); }
@@ -980,7 +1091,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
         .forEach(v => tr.appendChild(el("td", {}, v)));
       const td = el("td", { class: "l" }), r = el("span", { class: "react" }), d = el("span", { class: "dot" });
       d.style.background = labelColor(g.label); r.appendChild(d);
-      r.appendChild(document.createTextNode(SHORT_NAMES[g.label] + (g.snap || g.newsFlag ? " *" : "")));
+      r.appendChild(el("span", { class: "react-txt" }, SHORT_NAMES[g.label]));     // phones show just the dot
+      if (g.snap || g.newsFlag) r.appendChild(el("span", {}, "*"));
       td.appendChild(r); tr.appendChild(td);
       const toggle = () => { state.openWeek = open ? null : g.week; renderPanel(); draw(); };
       tr.addEventListener("click", toggle);
@@ -996,7 +1108,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
       if (open) { const dr = el("tr", { class: "detail" }), dc = el("td", { colspan: String(GCOLS.length) });
         dc.appendChild(gameDetail(g)); dr.appendChild(dc); tb.appendChild(dr); }
     }
-    t.appendChild(tb); panel.appendChild(t);
+    t.appendChild(tb);
+    const tx = el("div", { class: "table-x" }); tx.appendChild(t); panel.appendChild(tx);   // scrolls sideways on tiny screens
     const weeks = f => a.rows.filter(f).map(r => r.week).join(", ");
     const notes = ["Lines = lines beaten / lines posted. Red tags = news that week; blue = clutch moments. Reaction \u2013 = not labeled (too few posts or mixed tone)."];
     if (a.rows.some(r => r.snap)) notes.push("* Snap-limited: week " + weeks(r => r.snap));
@@ -1024,10 +1137,14 @@ tr.selected { background: var(--grid); font-weight: 600; }
     for (const a of rows.slice(0, 1000)) { const tr = el("tr", { tabindex: "0" });
       if (a.pid === state.selected) tr.className = "selected";
       for (const [k, , cls] of COLS) tr.appendChild(el("td", cls ? { class: cls } : {}, fmts[k](a[k])));
-      tr.addEventListener("click", () => select(a.pid, true));
-      tr.addEventListener("keydown", e => { if (e.key === "Enter") select(a.pid, true); });
+      tr.addEventListener("click", () => { select(a.pid, true); showChart(); });
+      tr.addEventListener("keydown", e => { if (e.key === "Enter") { select(a.pid, true); showChart(); } });
       tbody.appendChild(tr); }
   }
+  // One-column layout (phones, narrow windows): the chart and his games are above the table, so
+  // scroll up to them after picking a row, or the click looks like it did nothing.
+  const oneColumn = window.matchMedia("(max-width: 1100px)");
+  function showChart() { if (oneColumn.matches) document.querySelector(".layout").scrollIntoView({ behavior: "smooth", block: "start" }); }
 
   function refresh(refit) {
     const names = document.getElementById("names"); names.replaceChildren();
@@ -1037,6 +1154,7 @@ tr.selected { background: var(--grid); font-weight: 600; }
     updateFilterUI(); draw(); renderPanel(); renderTable();
   }
   window.addEventListener("resize", resize);
+  if (window.ResizeObserver) new ResizeObserver(() => resize()).observe(canvas);   // rotation, scrollbars, layout changes
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
   refresh(true); resize();
 })();
