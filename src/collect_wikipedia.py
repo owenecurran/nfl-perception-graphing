@@ -16,7 +16,7 @@ import requests
 
 import config
 
-USER_AGENT = "CSCI4521-final-project (student research; contact: your_email@umn.edu)"
+USER_AGENT = f"CSCI4521-final-project (student research; contact: {config.CONTACT_EMAIL})"
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 SPARQL = "https://query.wikidata.org/sparql"
 PAGEVIEWS = ("https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"
@@ -55,20 +55,32 @@ def map_ids_to_articles(external_ids, property_id, batch=200):
     return out
 
 
+def _norm_id(x):
+    """'16800.0' / 16800.0 / '16800' -> '16800' (rosters store ESPN ids differently by season)."""
+    if x is None or (isinstance(x, float) and pd.isna(x)) or str(x).strip() in ("", "nan", "<NA>"):
+        return None
+    try:
+        return str(int(float(x)))
+    except ValueError:
+        return str(x)
+
+
 def build_player_articles(rosters):
     """rosters: nflverse weekly rosters (gsis_id, pfr_id, espn_id). Returns player_id -> title."""
     ids = rosters[["gsis_id", "pfr_id", "espn_id"]].drop_duplicates("gsis_id")
     titles = {}
     pfr_prop = find_property_id("Pro-Football-Reference.com player ID")
+    print(f"  Wikidata property for PFR ids: {pfr_prop}")
     if pfr_prop:
         pfr_map = map_ids_to_articles(ids["pfr_id"], pfr_prop)
         titles.update({g: pfr_map[p] for g, p in zip(ids["gsis_id"], ids["pfr_id"]) if p in pfr_map})
     missing = ids[~ids["gsis_id"].isin(titles)]
     espn_prop = find_property_id("ESPN.com NFL athlete ID")
+    print(f"  Wikidata property for ESPN ids: {espn_prop}")
     if espn_prop and len(missing):
-        espn_map = map_ids_to_articles(missing["espn_id"].astype("string"), espn_prop)
-        titles.update({g: espn_map[str(e)] for g, e in zip(missing["gsis_id"], missing["espn_id"])
-                       if str(e) in espn_map})
+        espn_ids = missing["espn_id"].map(_norm_id)
+        espn_map = map_ids_to_articles(espn_ids, espn_prop)
+        titles.update({g: espn_map[e] for g, e in zip(missing["gsis_id"], espn_ids) if e in espn_map})
     print(f"Matched {len(titles)} of {len(ids)} players to Wikipedia articles")
     return titles
 
@@ -86,7 +98,7 @@ def fetch_pageviews(title, start="20210701", end=None):
                          "views": [i["views"] for i in items]})
 
 
-def collect(player_ids, rosters, start="20210701", end=None):
+def collect(player_ids, rosters, start="20210701", end=None, limit=None):
     """Pull pageviews for the given players and save them. Safe to re-run: skips done players."""
     out_path = config.PERCEPTION_DIR / "wiki_daily.parquet"
     done = pd.read_parquet(out_path) if out_path.exists() else pd.DataFrame(
@@ -95,7 +107,7 @@ def collect(player_ids, rosters, start="20210701", end=None):
     pd.Series(titles, name="title").rename_axis("player_id").to_csv(
         config.PERCEPTION_DIR / "wiki_titles.csv")
     frames = [done]
-    todo = [p for p in titles if p not in set(done["player_id"])]
+    todo = [p for p in titles if p not in set(done["player_id"])][:limit]
     for n, pid in enumerate(todo, 1):
         pv = fetch_pageviews(titles[pid], start, end)
         pv["player_id"] = pid

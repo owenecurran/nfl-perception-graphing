@@ -53,3 +53,7 @@ KEY_PLAY_WPA = 0.08           # a play that moved win probability 8+ points show
 RANDOM_SEED = 4521
 N_TUNING_TRIALS = 20         # random-search trials per model and feature group
 BOOTSTRAP_REPS = 1000
+
+# ---------------------------------------------------------------- collectors
+CONTACT_EMAIL = "your_email@umn.edu"   # put your email here: Wikimedia asks API users for a contact
+REDDIT_MAX_COMMENTS = 2000             # per post-game thread (oldest first); None = every comment

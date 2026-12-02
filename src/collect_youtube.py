@@ -32,13 +32,21 @@ DISCOVERY_QUERIES = [
 ]
 
 
+UNITS_USED = {"search": 0, "other": 0}     # rough count for this run (see the Quotas page for exact)
+
+
 def _get(endpoint, **params):
     params["key"] = os.environ["YOUTUBE_API_KEY"]
     for _ in range(3):
         r = requests.get(f"{API}/{endpoint}", params=params, timeout=30)
+        UNITS_USED["search" if endpoint == "search" else "other"] += 1
         if r.status_code in (500, 503):
             time.sleep(5)
             continue
+        if r.status_code == 403 and "quota" in r.text.lower():
+            # Free quota, no billing: going over just blocks requests until the daily reset.
+            raise SystemExit("YouTube daily quota is used up. Nothing is charged; finished channels are saved. "
+                             "Run the same command again after midnight Pacific time (2 a.m. Central).")
         r.raise_for_status()
         return r.json()
     r.raise_for_status()
@@ -120,7 +128,8 @@ def crawl_channels(channel_ids):
     for n, ch in enumerate([c for c in channel_ids if c not in set(raw["channel_id"])], 1):
         raw = pd.concat([raw, crawl_channel(ch)], ignore_index=True)
         raw.to_parquet(raw_path, index=False)
-        print(f"  youtube: crawled {n} channels, {len(raw)} shorts so far")
+        print(f"  youtube: crawled {n} channels, {len(raw)} shorts so far "
+              f"(~{UNITS_USED['other']:,} of 10,000 daily units used this run)")
     return raw
 
 

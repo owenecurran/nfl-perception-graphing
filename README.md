@@ -18,16 +18,20 @@ pip install -r requirements.txt
    ```
    Outputs go to `outputs/SYNTHETIC_TEST_ONLY/`. The perception numbers are made up, so those
    results only show the code runs. Don't report them.
-2. **Collect perception data** on your own computer (resumable; re-run to continue):
-   ```bash
-   python collect_data.py wikipedia
-   python collect_data.py reddit --seasons 2025 2026     # then 2021-2024 (slow)
-   export YOUTUBE_API_KEY=...                           # Google Cloud project, YouTube Data API v3
-   python collect_data.py youtube-discover              # then keep ~100 channels in the CSV
-   python collect_data.py youtube-crawl
+2. **Collect perception data** on your own computer. Each step is resumable: re-run it to continue.
+   Add `--limit 3` to any step to try it on a few players, games or channels first.
+   ```powershell
+   # once: put your email in CONTACT_EMAIL in config.py
+   python collect_data.py wikipedia                          # ~15-30 min
+   python collect_data.py reddit --seasons 2025 2026         # slow: run overnight, then 2021-2024
+   $env:YOUTUBE_API_KEY="your-key"                           # bash: export YOUTUBE_API_KEY=...
+   python collect_data.py youtube-discover                   # then set keep = FALSE on channels to drop
+   python collect_data.py youtube-crawl                      # ~10,000 quota units/day; re-run next day
    ```
-   Before running: put your email in `USER_AGENT` in `src/collect_wikipedia.py`, and check the
-   team subreddit names in `src/collect_reddit.py`.
+   Reddit and at least one other source are needed. Tone comes only from Reddit comments and
+   YouTube titles, so with Wikipedia alone no game can be labeled favorable or unfavorable.
+   Reddit reads up to `REDDIT_MAX_COMMENTS` (2,000) per thread, oldest first; set it to `None` in
+   `config.py` for every comment (slower).
 3. **Real run**: `python run_pipeline.py` (20 tuning trials per model and feature group).
 4. **Charts and the player explorer** (after either run):
    ```bash

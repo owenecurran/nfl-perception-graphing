@@ -53,6 +53,7 @@ TEAM_NICK = {
     "PHI": "Eagles", "PIT": "Steelers", "SF": "49ers", "SEA": "Seahawks", "TB": "Buccaneers",
     "TEN": "Titans", "WAS": "Commanders",
 }
+TEAM_NICK_ALIASES = {"WAS": ["Commanders", "Football Team"]}    # Washington Football Team in 2021
 
 
 def _get(endpoint, params, retries=5):
@@ -69,15 +70,15 @@ def _get(endpoint, params, retries=5):
     raise RuntimeError(f"Arctic Shift request failed: {endpoint} {params}")
 
 
-def _paginate(endpoint, params):
-    """Page through results sorted by created_utc ascending."""
+def _paginate(endpoint, params, max_rows=None):
+    """Page through results sorted by created_utc ascending (stop after max_rows)."""
     params = {**params, "limit": 100, "sort": "asc"}
     rows = []
     while True:
         batch = _get(endpoint, params)
         rows.extend(batch)
-        if len(batch) < 100:
-            return rows
+        if len(batch) < 100 or (max_rows and len(rows) >= max_rows):
+            return rows[:max_rows] if max_rows else rows
         params["after"] = int(batch[-1]["created_utc"]) + 1
 
 
@@ -92,7 +93,8 @@ def find_postgame_threads(subreddit, kickoff):
 
 
 def thread_comments(link_id):
-    return _paginate("comments/search", {"link_id": link_id})
+    """The thread's comments, oldest first, capped at REDDIT_MAX_COMMENTS (the immediate reaction)."""
+    return _paginate("comments/search", {"link_id": link_id}, max_rows=config.REDDIT_MAX_COMMENTS)
 
 
 def _permalink(c):
@@ -132,7 +134,7 @@ def kickoff_utc(game):
     return local.tz_localize("America/New_York").tz_convert("UTC")
 
 
-def collect(schedules, rosters_by_game, seasons=None):
+def collect(schedules, rosters_by_game, seasons=None, limit=None):
     """schedules: nflverse schedules. rosters_by_game: {game_id: DataFrame(player_id,
     player_display_name, team)} for the players who appeared in that game.
     Safe to re-run: games already in the output file are skipped."""
@@ -143,6 +145,8 @@ def collect(schedules, rosters_by_game, seasons=None):
     done_games = set(done["game_id"]) if len(done) else set()
     games = schedules if seasons is None else schedules[schedules["season"].isin(seasons)]
     games = games[games["home_score"].notna() & ~games["game_id"].isin(done_games)]
+    if limit:
+        games = games.head(limit)                   # quick test on a few games
     rows, texts = [], []
 
     def save():
@@ -165,8 +169,10 @@ def collect(schedules, rosters_by_game, seasons=None):
                 print(err)
                 continue
             if sub == "nfl":   # r/nfl has one thread per game: keep the one naming both teams
-                names = [TEAM_NICK.get(game["home_team"], ""), TEAM_NICK.get(game["away_team"], "")]
-                threads = [t for t in threads if all(n and n in t["title"] for n in names)]
+                names = [TEAM_NICK_ALIASES.get(tm, [TEAM_NICK.get(tm, "")])
+                         for tm in (game["home_team"], game["away_team"])]
+                threads = [t for t in threads
+                           if all(any(n and n in t["title"] for n in opts) for opts in names)]
             for t in threads:
                 counts, items = count_mentions(thread_comments(t["id"]), matcher)
                 rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
@@ -179,4 +185,5 @@ def collect(schedules, rosters_by_game, seasons=None):
             save()
             print(f"  reddit: {n}/{len(games)} games")
     save()
+    print(f"  reddit: done, {len(games)} games this run")
     return pd.read_parquet(out_path)
