@@ -47,6 +47,13 @@ def _get(endpoint, **params):
             # Free quota, no billing: going over just blocks requests until the daily reset.
             raise SystemExit("YouTube daily quota is used up. Nothing is charged; finished channels are saved. "
                              "Run the same command again after midnight Pacific time (2 a.m. Central).")
+        if r.status_code in (400, 401, 403):
+            try:
+                msg = r.json()["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                msg = r.text[:200]
+            raise SystemExit(f"YouTube rejected the request: {msg}\nCheck YOUTUBE_API_KEY "
+                             "(echo $env:YOUTUBE_API_KEY): one key, 39 characters, starting with AIza.")
         r.raise_for_status()
         return r.json()
     r.raise_for_status()

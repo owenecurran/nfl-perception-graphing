@@ -55,5 +55,5 @@ N_TUNING_TRIALS = 20         # random-search trials per model and feature group
 BOOTSTRAP_REPS = 1000
 
 # ---------------------------------------------------------------- collectors
-CONTACT_EMAIL = "your_email@umn.edu"   # put your email here: Wikimedia asks API users for a contact
+CONTACT_EMAIL = "curra188@umn.edu"   # put your email here: Wikimedia asks API users for a contact
 REDDIT_MAX_COMMENTS = 2000             # per post-game thread (oldest first); None = every comment

@@ -13,6 +13,10 @@ Outputs:
                                            subreddit, thread_id, comment_id, created_utc, score,
                                            text (first 300 characters), critical, positive,
                                            offfield, url. Usernames are not kept.
+  data/perception/reddit_threads.parquet   game_id, subreddit, thread_id, thread_title
+  data/perception/reddit_raw/<thread>.parquet  every downloaded comment (id, body, score,
+                                           created_utc, link_id, parent_id), so the counts can be
+                                           redone offline: python collect_data.py reddit-recount
 Scores are whatever Arctic Shift archived, usually soon after posting, so they run low.
 
 Arctic Shift has no fixed quota; on HTTP 429 we wait for X-RateLimit-Reset.
@@ -57,44 +61,94 @@ TEAM_NICK_ALIASES = {"WAS": ["Commanders", "Football Team"]}    # Washington Foo
 
 
 def _get(endpoint, params, retries=5):
-    for _ in range(retries):
-        r = SESSION.get(f"{API}/{endpoint}", params=params, timeout=60)
+    """GET with retries. 429 = rate limit (wait as told). 422 / 5xx / "Timeout" = the server refused
+    or timed out, which often works on a retry ("the database needs to warm up")."""
+    last = ""
+    for attempt in range(retries):
+        time.sleep(0.2)                                   # be considerate: it's a free service
+        try:
+            r = SESSION.get(f"{API}/{endpoint}", params=params, timeout=60)
+        except requests.RequestException as err:          # dropped connection: wait and retry
+            last = str(err)
+            time.sleep(5 * (attempt + 1))
+            continue
         if r.status_code == 429:
             time.sleep(float(r.headers.get("X-RateLimit-Reset", 30)) + 1)
             continue
-        if r.status_code >= 500:            # "Query timed out" and similar: retry
-            time.sleep(5)
+        body = {}
+        try:
+            body = r.json()
+        except ValueError:
+            pass
+        if r.status_code == 422 or r.status_code >= 500 or (body.get("data") is None and body.get("error")):
+            last = f"HTTP {r.status_code}: {body.get('error') or r.text[:200]}"
+            time.sleep(5 * (attempt + 1))
             continue
         r.raise_for_status()
-        return r.json().get("data", [])
-    raise RuntimeError(f"Arctic Shift request failed: {endpoint} {params}")
+        return body.get("data") or []
+    raise RuntimeError(f"Arctic Shift request failed after {retries} tries ({last}): {endpoint} {params}")
 
 
-def _paginate(endpoint, params, max_rows=None):
-    """Page through results sorted by created_utc ascending (stop after max_rows)."""
+def _paginate(endpoint, params, max_rows=None, retries=5):
+    """Page through results sorted by created_utc ascending (stop after max_rows).
+    Several comments can share a second, so each page starts AT the last timestamp (not after it)
+    and duplicates are dropped by id."""
     params = {**params, "limit": 100, "sort": "asc"}
-    rows = []
+    rows, seen = [], set()
     while True:
-        batch = _get(endpoint, params)
-        rows.extend(batch)
-        if len(batch) < 100 or (max_rows and len(rows) >= max_rows):
+        batch = _get(endpoint, params, retries=retries)
+        new = [b for b in batch if b.get("id") not in seen]
+        seen.update(b.get("id") for b in new)
+        rows.extend(new)
+        if len(batch) < 100 or not new or (max_rows and len(rows) >= max_rows):
             return rows[:max_rows] if max_rows else rows
-        params["after"] = int(batch[-1]["created_utc"]) + 1
+        last = int(batch[-1]["created_utc"])
+        same_second = all(int(b["created_utc"]) == last for b in batch)
+        params["after"] = last + 1 if same_second else last
+
+
+POST_FIELDS = "id,title,created_utc,num_comments,subreddit"
+COMMENT_FIELDS = "id,body,score,created_utc,link_id,parent_id"
 
 
 def find_postgame_threads(subreddit, kickoff):
-    """Post-game threads in `subreddit` created within 2 days after kickoff (pd.Timestamp, UTC)."""
-    posts = _paginate("posts/search", {
-        "subreddit": subreddit,
-        "after": int(kickoff.timestamp()),
-        "before": int((kickoff + pd.Timedelta(days=2)).timestamp()),
-    })
-    return [p for p in posts if POSTGAME.search(p.get("title", ""))]
+    """Post-game threads in `subreddit` created within 2 days after kickoff (pd.Timestamp, UTC).
+    r/nfl is huge, so it uses a title keyword search (returns just the threads), falling back to
+    listing. Team subreddits are small: listing their 2 days of posts is cheap and reliable,
+    while keyword search there often times out on the server."""
+    window = {"subreddit": subreddit, "after": int(kickoff.timestamp()),
+              "before": int((kickoff + pd.Timedelta(days=2)).timestamp()), "fields": POST_FIELDS}
+    posts = []
+    if subreddit.lower() == "nfl":
+        try:
+            posts = _get("posts/search", {**window, "title": "post game thread", "limit": 100}, retries=2)
+        except RuntimeError:
+            posts = []
+    if not any(POSTGAME.search(p.get("title", "")) for p in posts):
+        posts = _paginate("posts/search", window, max_rows=3000)
+    unique = {p["id"]: p for p in posts}
+    return [p for p in unique.values() if POSTGAME.search(p.get("title", ""))]
 
 
-def thread_comments(link_id):
-    """The thread's comments, oldest first, capped at REDDIT_MAX_COMMENTS (the immediate reaction)."""
-    return _paginate("comments/search", {"link_id": link_id}, max_rows=config.REDDIT_MAX_COMMENTS)
+def thread_comments(link_id, offline=False):
+    """The thread's comments, oldest first, capped at REDDIT_MAX_COMMENTS (the immediate reaction).
+    Saved to data/perception/reddit_raw/<thread id>.parquet the first time, then read from there,
+    so changing the name matcher or tone words only needs `reddit-recount`, not a new download."""
+    raw_dir = config.PERCEPTION_DIR / "reddit_raw"
+    path = raw_dir / f"{link_id}.parquet"
+    if path.exists():
+        df = pd.read_parquet(path)
+        df["body"] = df["body"].fillna("").astype(str)
+        return df.to_dict("records")
+    if offline:
+        raise RuntimeError("no saved comments for this thread")
+    rows = _paginate("comments/search", {"link_id": link_id, "fields": COMMENT_FIELDS},
+                     max_rows=config.REDDIT_MAX_COMMENTS, retries=8)   # ~3 min of patience per page
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    pd.DataFrame(rows, columns=COMMENT_FIELDS.split(",")).to_parquet(tmp, index=False)
+    tmp.replace(path)                     # never leave a half-written file if stopped mid-save
+    return rows
 
 
 def _permalink(c):
@@ -134,56 +188,119 @@ def kickoff_utc(game):
     return local.tz_localize("America/New_York").tz_convert("UTC")
 
 
-def collect(schedules, rosters_by_game, seasons=None, limit=None):
+def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False):
     """schedules: nflverse schedules. rosters_by_game: {game_id: DataFrame(player_id,
     player_display_name, team)} for the players who appeared in that game.
-    Safe to re-run: games already in the output file are skipped."""
+    Safe to re-run: games already in the output file are skipped.
+    recount=True: no internet. Redo the counts for every game whose threads and comments are
+    saved (reddit_threads.parquet + reddit_raw/), after editing the matcher or tone words."""
     out_path = config.PERCEPTION_DIR / "reddit_mentions.parquet"
     text_path = config.PERCEPTION_DIR / "reddit_comments.parquet"
-    done = pd.read_parquet(out_path) if out_path.exists() else pd.DataFrame()
-    done_text = pd.read_parquet(text_path) if text_path.exists() else pd.DataFrame()
-    done_games = set(done["game_id"]) if len(done) else set()
+    threads_path = config.PERCEPTION_DIR / "reddit_threads.parquet"
+    done = pd.read_parquet(out_path) if out_path.exists() else pd.DataFrame(columns=["game_id"])
+    done_text = pd.read_parquet(text_path) if text_path.exists() else pd.DataFrame(columns=["game_id"])
+    saved_threads = (pd.read_parquet(threads_path) if threads_path.exists()
+                     else pd.DataFrame(columns=["game_id", "subreddit", "thread_id", "thread_title"]))
     games = schedules if seasons is None else schedules[schedules["season"].isin(seasons)]
-    games = games[games["home_score"].notna() & ~games["game_id"].isin(done_games)]
+    games = games[games["home_score"].notna()]
+    if recount:
+        games = games[games["game_id"].isin(set(saved_threads["game_id"]))]
+        by_game_sub = {k: [{"id": r.thread_id, "title": r.thread_title} for r in d.itertuples()]
+                       for k, d in saved_threads.groupby(["game_id", "subreddit"])}
+    else:
+        games = games[~games["game_id"].isin(set(done["game_id"]))]
     if limit:
         games = games.head(limit)                   # quick test on a few games
-    rows, texts = [], []
+    redo = set(games["game_id"]) if recount else set()
+    rows, texts, found = [], [], []
 
     def save():
-        pd.concat([done, pd.DataFrame(rows)], ignore_index=True).to_parquet(out_path, index=False)
-        pd.concat([done_text, pd.DataFrame(texts)], ignore_index=True).to_parquet(text_path, index=False)
+        pd.concat([done[~done["game_id"].isin(redo)], pd.DataFrame(rows)],
+                  ignore_index=True).to_parquet(out_path, index=False)
+        pd.concat([done_text[~done_text["game_id"].isin(redo)], pd.DataFrame(texts)],
+                  ignore_index=True).to_parquet(text_path, index=False)
+        if not recount:
+            pd.concat([saved_threads, pd.DataFrame(found, columns=saved_threads.columns)], ignore_index=True) \
+              .drop_duplicates(["game_id", "subreddit", "thread_id"], keep="last") \
+              .to_parquet(threads_path, index=False)
 
+    def do_game(game, roster):
+        """Rows for one game. ok=False if a thread search or download failed: then nothing is
+        saved for the game, so it is retried (at the end of this run, and on any re-run)."""
+        g_rows, g_texts, g_found, ok = [], [], [], True
+        kickoff = kickoff_utc(game)
+        coaches = [str(game.get(k) or "").split()[-1] for k in ("home_coach", "away_coach")
+                   if str(game.get(k) or "").strip()]        # "Ben Johnson" is not Roschon Johnson
+        subs = {"nfl": build_matcher(roster, exclude_last=coaches)}   # last names unique across both teams
+        for team in (game["home_team"], game["away_team"]):
+            if team in TEAM_SUBS:                           # inside a team sub, use that roster
+                subs[TEAM_SUBS[team]] = build_matcher(roster[roster["team"] == team], exclude_last=coaches)
+        for sub, matcher in subs.items():
+            if recount:
+                threads = by_game_sub.get((game["game_id"], sub), [])
+            else:
+                try:
+                    threads = find_postgame_threads(sub, kickoff)
+                except RuntimeError as err:
+                    print(f"    {game['game_id']} r/{sub}: thread search failed ({err})")
+                    ok = False
+                    continue
+                if sub == "nfl":   # r/nfl has one thread per game: keep the one naming both teams
+                    names = [TEAM_NICK_ALIASES.get(tm, [TEAM_NICK.get(tm, "")])
+                             for tm in (game["home_team"], game["away_team"])]
+                    threads = [t for t in threads
+                               if all(any(n and n in t["title"] for n in opts) for opts in names)]
+            for t in threads:
+                try:
+                    comments = thread_comments(t["id"], offline=recount)
+                except RuntimeError as err:
+                    print(f"    skipped thread {t['id']} ({err})")
+                    ok = False
+                    continue
+                g_found.append({"game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"],
+                                "thread_title": t.get("title", "")})
+                counts, items = count_mentions(comments, matcher)
+                g_rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
+                            "thread_id": t["id"], "thread_title": t.get("title", ""),
+                            "mentions": c[0], "critical": c[1], "positive": c[2], "offfield": c[3]}
+                           for pid, c in counts.items()]
+                g_texts += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
+                            for it in items]
+        return g_rows, g_texts, g_found, ok or recount
+
+    failed = []
     for n, game in enumerate(games.to_dict("records"), 1):
         roster = rosters_by_game.get(game["game_id"])
         if roster is None or roster.empty:
             continue
-        kickoff = kickoff_utc(game)
-        subs = {"nfl": build_matcher(roster)}               # last names unique across both teams
-        for team in (game["home_team"], game["away_team"]):
-            if team in TEAM_SUBS:                           # inside a team sub, use that roster
-                subs[TEAM_SUBS[team]] = build_matcher(roster[roster["team"] == team])
-        for sub, matcher in subs.items():
-            try:
-                threads = find_postgame_threads(sub, kickoff)
-            except RuntimeError as err:
-                print(err)
-                continue
-            if sub == "nfl":   # r/nfl has one thread per game: keep the one naming both teams
-                names = [TEAM_NICK_ALIASES.get(tm, [TEAM_NICK.get(tm, "")])
-                         for tm in (game["home_team"], game["away_team"])]
-                threads = [t for t in threads
-                           if all(any(n and n in t["title"] for n in opts) for opts in names)]
-            for t in threads:
-                counts, items = count_mentions(thread_comments(t["id"]), matcher)
-                rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
-                          "thread_id": t["id"], "thread_title": t.get("title", ""),
-                          "mentions": c[0], "critical": c[1], "positive": c[2], "offfield": c[3]}
-                         for pid, c in counts.items()]
-                texts += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
-                          for it in items]
-        if n % 20 == 0:                                     # checkpoint
+        g_rows, g_texts, g_found, ok = do_game(game, roster)
+        if ok:
+            rows += g_rows
+            texts += g_texts
+            found += g_found
+        else:
+            failed.append((game, roster))
+            print(f"    {game['game_id']}: not saved yet, will retry it at the end")
+        if n % (200 if recount else 20) == 0:               # checkpoint
             save()
-            print(f"  reddit: {n}/{len(games)} games")
+            print(f"  reddit: {n}/{len(games)} games{' recounted' if recount else ''}")
+    if failed:                                              # one more try, after a pause
+        print(f"  reddit: retrying {len(failed)} game(s) that had a failed request")
+        time.sleep(60)
+        still = []
+        for game, roster in failed:
+            g_rows, g_texts, g_found, ok = do_game(game, roster)
+            if ok:
+                rows += g_rows
+                texts += g_texts
+                found += g_found
+            else:
+                still.append((game, roster))
+        failed = still
     save()
-    print(f"  reddit: done, {len(games)} games this run")
+    print(f"  reddit: done, {len(games)} games {'recounted from saved comments' if recount else 'this run'}")
+    if failed:
+        print(f"  reddit: {len(failed)} game(s) still incomplete and not saved: "
+              f"{', '.join(g['game_id'] for g, _ in failed)}. Run the same command again later to retry "
+              "them (saved comments are reused, so it's quick).")
     return pd.read_parquet(out_path)

@@ -4,6 +4,7 @@ The word lists are hand-built (no pre-trained models, per the course rules).
 Check them against ~300 hand-labeled titles/comments and edit as needed.
 """
 import re
+from collections import Counter
 
 CRITICAL_WORDS = [
     "fraud", "washed", "exposed", "overrated", "bust", "trash", "garbage", "terrible", "awful",
@@ -43,7 +44,8 @@ def tone(text):
 
 # ------------------------------------------------------------------ name matching
 NICKNAMES = {
-    # "nickname": "full name as in nflverse player_display_name"; extend as needed
+    # "nickname": "full name as in nflverse player_display_name" (Jr./Sr./III can be left off);
+    # extend as needed. Used only when that player is in the roster being matched.
     "cmc": "Christian McCaffrey",
     "puka": "Puka Nacua",
     "saquon": "Saquon Barkley",
@@ -51,35 +53,106 @@ NICKNAMES = {
     "jjettas": "Justin Jefferson",
     "ja'marr": "Ja'Marr Chase",
     "mahomes": "Patrick Mahomes",
+    "tua": "Tua Tagovailoa",
+    "dak": "Dak Prescott",
+    "lamar": "Lamar Jackson",
+    "kyler": "Kyler Murray",
+    "deebo": "Deebo Samuel",
+    "bijan": "Bijan Robinson",
+    "ceedee": "CeeDee Lamb",
+    "tyreek": "Tyreek Hill",
+    "jsn": "Jaxon Smith-Njigba",
+    "amon-ra": "Amon-Ra St. Brown",
+    "arsb": "Amon-Ra St. Brown",
+    "mhj": "Marvin Harrison Jr.",
+    "btj": "Brian Thomas Jr.",
 }
 
+# "Marvin Harrison Jr." -> "Marvin Harrison". People rarely type the suffix, and a key ending in
+# "." never matched at all before (a word boundary can't follow a period).
+_SUFFIX = re.compile(r"\s+(?:jr|sr|ii|iii|iv|v)\.?$", re.IGNORECASE)
+# Last names that are also everyday words ("would love to see...", "that hurts", "let him cook",
+# "pass rush"). On their own they only count when written Capitalized or ALL CAPS. Picked by
+# checking which last names showed up mostly in lowercase in the 2025-26 Reddit comments.
+WORD_NAMES = {
+    "love", "hurts", "cook", "cooks", "young", "chase", "lock", "long", "white", "black", "green",
+    "gray", "strange", "likely", "worthy", "downs", "rush", "lane", "swift", "hill", "hunt", "rice",
+    "price", "bell", "ward", "dart", "hunter", "golden", "fields", "hall", "mills", "little",
+    "small", "strong", "pierce", "king", "blue", "burden", "horn", "best", "banks", "page", "hope",
+    "early", "cash", "case", "power", "means", "west", "wise", "knight", "moss", "reed", "penny",
+    "bush", "mack", "story", "rivers", "bond", "sermon",
+}
+NEVER_ALONE = {"washington"}        # usually the team, not Malik / Mike Washington
+SHORT_LAST_OK = {"nix"}             # 3-letter last names are skipped ("Fox", "Lee"), except these
+# Capitalized phrases that contain a player's last name but aren't about him
+_IGNORE = re.compile(r"hall of fame|ford field|taylor swift", re.IGNORECASE)
 
-def build_matcher(players, allow_last_name=True):
+
+def _base_name(name):
+    return _SUFFIX.sub("", str(name).strip())
+
+
+def _name_keys(name):
+    """Ways a full name gets typed: as listed, without periods ("AJ Brown", "Amon-Ra St Brown"),
+    without apostrophes ("Jamarr Chase"), and with spaced initials ("A. J. Brown")."""
+    base = _base_name(name)
+    first, _, rest = base.partition(" ")
+    forms = {base}
+    if rest and re.fullmatch(r"(?:[A-Z]\.?){2}", first):          # A.J. / AJ / DK / T.J.
+        a, b = first.replace(".", "")
+        forms |= {f"{a}{b} {rest}", f"{a}.{b}. {rest}", f"{a}. {b}. {rest}"}
+    forms |= {f.replace(".", "") for f in forms} | {f.replace("'", "") for f in forms}
+    return {f.lower().strip() for f in forms if f.strip()}
+
+
+def _compile_names(keys, flags=0):
+    escaped = sorted((re.escape(k) for k in keys), key=len, reverse=True)
+    # (?<!\w) / (?!\w) instead of \b, so keys may start or end with "." or "'"
+    return re.compile(r"(?<!\w)(" + "|".join(escaped) + r")(?!\w)", flags)
+
+
+def build_matcher(players, allow_last_name=True, exclude_last=()):
     """Build a regex matcher for a set of players.
 
     players: DataFrame with columns player_id, player_display_name (one game's two rosters,
     or one team's roster inside its own subreddit). Last names are used only when they are
     unique within `players`, which is why per-game or per-team rosters work best.
+    exclude_last: last names never matched alone (e.g. the two head coaches: "Ben Johnson"
+    is not Roschon Johnson). A name or nickname that fits two players is dropped.
     Returns a function text -> set of player_ids mentioned.
     """
     players = players.drop_duplicates("player_id")
-    patterns = {}
-    last_counts = players["player_display_name"].str.split().str[-1].str.lower().value_counts()
-    for pid, name in zip(players["player_id"], players["player_display_name"]):
-        keys = {name.lower()}
-        last = name.split()[-1].lower()
-        if allow_last_name and last_counts.get(last, 0) == 1 and len(last) >= 4:
-            keys.add(last)
-        for nick, full in NICKNAMES.items():
-            if full.lower() == name.lower():
-                keys.add(nick)
-        for k in keys:
-            patterns[k] = pid
-    if not patterns:
+    names = dict(zip(players["player_id"], players["player_display_name"].astype(str)))
+    lasts = {pid: _base_name(n).split()[-1].lower() for pid, n in names.items() if _base_name(n)}
+    last_counts = Counter(lasts.values())
+    exclude = {str(e).lower() for e in exclude_last} | NEVER_ALONE
+    nicks = {}
+    for nick, full in NICKNAMES.items():
+        nicks.setdefault(_base_name(full).lower(), set()).add(nick)
+    keys, word_keys = {}, {}                       # key -> player ids (case-insensitive / exact case)
+    for pid, name in names.items():
+        for k in _name_keys(name) | nicks.get(_base_name(name).lower(), set()):
+            keys.setdefault(k, set()).add(pid)
+        last = lasts.get(pid)
+        if (allow_last_name and last and last_counts[last] == 1 and last not in exclude
+                and (len(last) >= 4 or last in SHORT_LAST_OK)):
+            if last in WORD_NAMES:
+                for form in (last.capitalize(), last.upper()):
+                    word_keys.setdefault(form, set()).add(pid)
+            else:
+                keys.setdefault(last, set()).add(pid)
+    keys = {k: ids.pop() for k, ids in keys.items() if len(ids) == 1}
+    word_keys = {k: ids.pop() for k, ids in word_keys.items() if len(ids) == 1}
+    if not keys and not word_keys:
         return lambda text: set()
-    regex = _compile(list(patterns))
+    regex = _compile_names(keys, re.IGNORECASE) if keys else None
+    word_regex = _compile_names(word_keys) if word_keys else None
 
     def match(text):
-        return {patterns[m.lower()] for m in regex.findall(text or "") if m.lower() in patterns}
+        text = _IGNORE.sub(" ", str(text or "").replace("’", "'").replace("‘", "'"))
+        found = {keys.get(m.lower()) for m in regex.findall(text)} if regex else set()
+        if word_regex:
+            found |= {word_keys.get(m) for m in word_regex.findall(text)}
+        return found - {None}
 
     return match
