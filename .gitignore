@@ -3,5 +3,5 @@ data/
 outputs/
 __pycache__/
 *.pyc
-# The public page is published from its own small repo (see README: "Put the explorer online")
 site/
+# docs/ is committed on purpose: it holds the public explorer page that GitHub Pages serves

@@ -1,8 +1,8 @@
 """Build an interactive player explorer: a single HTML page you open in any browser.
 
   python build_explorer.py            # writes outputs/<run>/player_explorer.html and opens it
-  python build_explorer.py --site     # also writes site/index.html, ready for GitHub Pages or itch.io
-                                      # (copied post text left out, links kept; --keep-text keeps it)
+  python build_explorer.py --site     # also writes docs/index.html, which GitHub Pages serves from
+                                      # this repo (copied post text left out, links kept; --keep-text keeps it)
 
 Pick a season, search for a player, drag to pan, Ctrl+scroll (or pinch, or the +/- buttons) to
 zoom, hover for details, click a dot or a table row to see that player's games. Click a game
@@ -202,10 +202,11 @@ def build(site=False, keep_text=False):
     out.write_text(html, encoding="utf-8")
     print(f"Wrote {out} ({out.stat().st_size / 1e6:.1f} MB)")
     if site:
-        site_dir = config.ROOT / "site"
+        site_dir = config.ROOT / "docs"          # GitHub Pages: Settings -> Pages -> main branch, /docs
         site_dir.mkdir(exist_ok=True)
         (site_dir / "index.html").write_text(html, encoding="utf-8")
-        print(f"Wrote {site_dir / 'index.html'}: upload this file to GitHub Pages or itch.io (see README).")
+        (site_dir / ".nojekyll").write_text("", encoding="utf-8")   # serve the file as-is, no Jekyll build
+        print(f"Wrote {site_dir / 'index.html'}: commit and push it, and GitHub Pages serves it (see README).")
         if synthetic:
             print("!! This page uses SYNTHETIC perception data (fake reactions and placeholder posts about real "
                   "players). Fine for testing the upload; publish the real run before sharing it widely.")

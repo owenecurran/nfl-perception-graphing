@@ -73,34 +73,45 @@ shows every player-game instead of season averages.
 
 ## Put the explorer online
 
-The explorer is one self-contained HTML file, so any static host works. Build the public version with
+The explorer is one self-contained HTML file, so GitHub Pages can serve it straight from this repo,
+next to the code. Build the public version with
 ```bash
 python build_explorer.py --site
 ```
-This writes `site/index.html`. It's the same page, except Reddit comments and YouTube titles show
-as links instead of copied text (they're other people's posts, and YouTube's API policies limit
-keeping titles). Add `--keep-text` if you want the text anyway. The page credits nflverse and FTN
-(FTN's CC-BY-SA license requires the credit).
+This writes `docs/index.html`. It's the same page, except Reddit comments and YouTube titles show as
+links instead of copied text (they're other people's posts, and YouTube's API policies limit keeping
+titles). Add `--keep-text` if you want the text anyway. The page credits nflverse and FTN (FTN's
+CC-BY-SA license requires the credit). `data/` and `outputs/` are in `.gitignore`, so only the code
+and the page go to GitHub.
 
-**GitHub Pages (recommended).** A small repo with just the page, so none of your code or data goes public:
-1. On github.com, create a new **public** repository, e.g. `nfl-perception-explorer`.
-2. Click "uploading an existing file", drag in `site/index.html`, and commit.
-   The browser upload limit is 25 MB per file; past that, push with git instead.
-3. Go to Settings → Pages → Build and deployment: pick "Deploy from a branch", branch `main`,
-   folder `/ (root)`, and Save.
-4. After a minute the page is at `https://<your-username>.github.io/nfl-perception-explorer/`.
-   To update it, rebuild and upload `index.html` again.
+**First time:**
+1. On github.com, create an empty repository, e.g. `nfl-perception` (no README, so it doesn't clash).
+2. In this folder:
+   ```bash
+   git add .
+   git commit -m "NFL perception project and player explorer"
+   git branch -M main
+   git remote add origin https://github.com/<your-username>/nfl-perception.git
+   git push -u origin main
+   ```
+3. On GitHub, go to Settings → Pages → Build and deployment: "Deploy from a branch", branch `main`,
+   folder `/docs`, and Save.
+4. After a minute or two the page is at `https://<your-username>.github.io/nfl-perception/`.
+   Put that link at the top of this README so it shows on the repo page.
 
-Pages on a private repo needs GitHub Pro, which students get free through the GitHub Student
-Developer Pack.
+**To update:** rebuild with `--site`, then `git add docs`, `git commit`, `git push`. Pages
+redeploys by itself.
 
-**itch.io.** Create a new project, set "Kind of project" to HTML, upload `site/index.html`, and tick
-"This file will be played in the browser". Set the embed size to about 1400 × 1000 and turn on
-the fullscreen button and scrollbars, since the page is wide. It runs inside itch's frame on a
-game-store page, so GitHub Pages is the better fit for a class project.
+The repo has to be public for Pages on a free account; Pages on a private repo needs GitHub Pro,
+which students get free through the GitHub Student Developer Pack. Check your course's policy on
+posting project code publicly before making it public.
 
-Publish from the real run. The synthetic build shows made-up reactions and placeholder posts
-next to real players' names; it's fine for testing the upload, not for sharing.
+Publish from the real run. The synthetic build shows made-up reactions and placeholder posts next to
+real players' names; it's fine for testing, not for sharing.
+
+**itch.io instead:** create a project, set "Kind of project" to HTML, upload `docs/index.html`, tick
+"This file will be played in the browser", and set the embed to about 1400 × 1000 with fullscreen
+and scrollbars on.
 
 ## Clutch moments
 
