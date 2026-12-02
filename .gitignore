@@ -1,0 +1,7 @@
+# Downloaded and generated data stay on your computer (large, and some can't be redistributed)
+data/
+outputs/
+__pycache__/
+*.pyc
+# The public page is published from its own small repo (see README: "Put the explorer online")
+site/

@@ -1,0 +1,942 @@
+"""Build an interactive player explorer: a single HTML page you open in any browser.
+
+  python build_explorer.py            # writes outputs/<run>/player_explorer.html and opens it
+  python build_explorer.py --site     # also writes site/index.html, ready for GitHub Pages or itch.io
+                                      # (copied post text left out, links kept; --keep-text keeps it)
+
+Pick a season, search for a player, drag to pan, Ctrl+scroll (or pinch, or the +/- buttons) to
+zoom, hover for details, click a dot or a table row to see that player's games. Click a game
+to see his lines for it (over/under, biggest swing highlighted), the spread and total, and the
+posts and videos behind its reaction label. Everything is embedded in the one file (no server,
+no internet needed), so you can also send the file to someone.
+"""
+import json
+import sys
+import webbrowser
+
+import pandas as pd
+
+import config
+from src import features, labels, nflverse_data as nd, prop_lines
+
+USE_SYNTHETIC = None        # None = real labels if they exist, else the synthetic test run
+EVIDENCE_PER_GAME = 5       # posts/videos shown per favorable or unfavorable game
+EVIDENCE_CHARS = 180        # text kept per item (the full text is in evidence.parquet)
+KEY_PLAYS_PER_GAME = 5
+KEY_PLAY_ORDER = ["Game-winning TD", "On the game-winning field-goal drive",
+                  "Dropped pass in a clutch moment", "Biggest play", "Costliest play"]
+
+
+def _clean_id(x):
+    if x is None or (isinstance(x, float) and pd.isna(x)):
+        return None
+    return str(int(x)) if isinstance(x, float) else str(x)
+
+
+def _links(df):
+    """Ids for outside links: PFR/ESPN game and player pages, Wikipedia titles, Reddit threads."""
+    seasons = sorted(df["season"].unique())
+    sched = nd.load_schedules(seasons).drop_duplicates("game_id").set_index("game_id")
+    ros = nd.load_rosters_weekly(seasons)[["gsis_id", "pfr_id", "espn_id"]].dropna(subset=["gsis_id"])
+    ids = ros.groupby("gsis_id").last()
+    wiki_path = config.PERCEPTION_DIR / "wiki_titles.csv"
+    wiki = pd.read_csv(wiki_path).set_index("player_id")["title"].to_dict() if wiki_path.exists() else {}
+    threads = {}
+    rm_path = config.PERCEPTION_DIR / "reddit_mentions.parquet"
+    if rm_path.exists():
+        rm = pd.read_parquet(rm_path)
+        if "thread_id" in rm.columns:
+            for gid, g in rm.drop_duplicates(["game_id", "thread_id"]).groupby("game_id"):
+                threads[gid] = [[s_, t, ti] for s_, t, ti in zip(g["subreddit"], g["thread_id"], g["thread_title"])]
+    return sched, ids, wiki, threads
+
+
+def _key_plays(df):
+    path = config.PROCESSED_DIR / "key_plays.parquet"
+    if path.exists():
+        kp = pd.read_parquet(path)
+    else:
+        seasons = sorted(df["season"].unique())
+        kp = features._clutch(nd.load_pbp(seasons), nd.load_ftn(seasons))[1]
+    kp = kp.assign(order=kp["kind"].map({k: i for i, k in enumerate(KEY_PLAY_ORDER)}))
+    kp = kp.sort_values(["order", "play_id"]).groupby(["player_id", "game_id"]).head(KEY_PLAYS_PER_GAME)
+    out = {}
+    for (pid, gid), g in kp.sort_values("play_id").groupby(["player_id", "game_id"], sort=False):
+        out[(pid, gid)] = [[k, None if pd.isna(q) else int(q), t or "", (d or "")[:240],
+                            None if pd.isna(w) else round(float(w), 3)]
+                           for k, q, t, d, w in zip(g["kind"], g["qtr"], g["time"], g["desc"], g["wpa"])]
+    return out
+
+
+def _news(t):
+    """The week's news for one player-game row, as short fields for the explorer."""
+    get = lambda c: getattr(t, c, None)
+    has = lambda c: get(c) is not None and not (isinstance(get(c), float) and pd.isna(get(c)))
+    n = {}
+    if get("injury_pre") == 1 and has("injury_note"):
+        n["inj"] = get("injury_note")
+    elif get("injury_pre") == 1:
+        n["inj"] = "On the injury report"
+    if has("injury_play"):
+        n["hurt"] = get("injury_play")[:240]
+    if has("trade_note"):
+        n["trade"] = get("trade_note")
+    if get("team_changed") == 1:
+        n["newteam"] = get("prev_team") if has("prev_team") else "another team"
+    if get("returning") == 1:
+        n["ret"] = get("missed_weeks") if has("missed_weeks") else "?"
+    if get("snap_limited") == 1:
+        n["snap"] = [round(float(get("offense_pct")), 2), round(float(get("snap_baseline")), 2)]
+    if get("offfield_pre") == 1:
+        n["offpre"] = 1
+    if get("offfield_post") == 1:
+        n["offpost"] = 1
+    return n or 0
+
+
+def _evidence(df, synthetic):
+    path = config.PROCESSED_DIR / ("evidence_SYNTHETIC.parquet" if synthetic else "evidence.parquet")
+    ev = pd.read_parquet(path) if path.exists() else labels.build_evidence(df, synthetic=synthetic)
+    lab = df.set_index(["player_id", "game_id"])["label"]
+    ev = ev.assign(label=pd.MultiIndex.from_frame(ev[["player_id", "game_id"]]).map(lab))
+    ev = ev[ev["label"].isin([1, 2])]
+    # items that push the same way as the label first, then the most-seen
+    ev = ev.assign(agrees=((ev["label"] == 1) & (ev["push"] > 0)) | ((ev["label"] == 2) & (ev["push"] < 0)))
+    ev = ev.sort_values(["agrees", "engagement"], ascending=False)
+    return ev.groupby(["player_id", "game_id"]).head(EVIDENCE_PER_GAME)
+
+
+def build(site=False, keep_text=False):
+    synthetic = USE_SYNTHETIC
+    if synthetic is None:
+        synthetic = not (config.PROCESSED_DIR / "labeled.parquet").exists()
+    labeled = config.PROCESSED_DIR / ("labeled_SYNTHETIC.parquet" if synthetic else "labeled.parquet")
+    run_dir = config.OUTPUT_DIR / "SYNTHETIC_TEST_ONLY" if synthetic else config.OUTPUT_DIR
+    run_dir.mkdir(parents=True, exist_ok=True)
+    df = pd.read_parquet(labeled)
+
+    print("Building lines and over/under results ...")
+    long = prop_lines.build(df)
+    df = prop_lines.add_prop_summary(df, long)
+    market_keys = list(prop_lines.MARKETS)
+    props = {}
+    for (pid, gid), g in long.groupby(["player_id", "game_id"], sort=False):
+        props[(pid, gid)] = [[market_keys.index(m), float(l), float(a), int(b), int(big),
+                              int(src == "sportsbook")]
+                             for m, l, a, b, big, src in zip(g["market"], g["line"], g["actual"],
+                                                             g["beat"], g["biggest"], g["line_source"])]
+    print("Collecting the posts behind each label ...")
+    ev = _evidence(df, synthetic)
+    if site and not keep_text:
+        # Public page: link to Reddit comments and YouTube Shorts instead of copying their text
+        # (other people's posts; YouTube's API policies limit keeping and showing titles).
+        ev = ev.assign(text=ev["text"].where(ev["url"].isna() | (ev["url"] == ""), ""))
+    sources = sorted(ev["source"].dropna().unique().tolist())
+    evidence = {}
+    for (pid, gid), g in ev.groupby(["player_id", "game_id"], sort=False):
+        evidence[(pid, gid)] = [[sources.index(s), (t or "")[:EVIDENCE_CHARS], u or "",
+                                 None if pd.isna(e) else int(e), k == "views", int(pu)]
+                                for s, t, u, e, k, pu in zip(g["source"], g["text"], g["url"],
+                                                             g["engagement"], g["engagement_kind"], g["push"])]
+
+    print("Gathering links, news and key plays ...")
+    sched, ids, wiki, threads = _links(df)
+    key_plays = _key_plays(df)
+    players = (df.drop_duplicates("player_id").set_index("player_id")[["player_display_name", "position"]])
+    pid_index = {pid: i for i, pid in enumerate(players.index)}
+    player_list = [[n, p, _clean_id(ids["pfr_id"].get(pid)), _clean_id(ids["espn_id"].get(pid)), wiki.get(pid)]
+                   for pid, n, p in zip(players.index, players["player_display_name"], players["position"])]
+    game_ids = sorted(df["game_id"].unique())
+    gid_index = {g: i for i, g in enumerate(game_ids)}
+    game_list = []
+    for g in game_ids:
+        row = sched.loc[g] if g in sched.index else None
+        game_list.append([g, None if row is None else _clean_id(row.get("pfr")),
+                          None if row is None else _clean_id(row.get("espn")),
+                          None if row is None else str(row.get("gameday")), threads.get(g, [])])
+
+    def r(x, nd=2):
+        return None if pd.isna(x) else round(float(x), nd)
+
+    games = {}
+    for season, g in df.sort_values(["season", "week"]).groupby("season"):
+        rows = []
+        for t in g.itertuples():
+            label = -1 if pd.isna(t.label) else int(t.label)
+            pos_share = (t.net_tone + t.critical_share) if pd.notna(t.net_tone) else None
+            rows.append([pid_index[t.player_id], int(t.week), t.team, t.opponent_team,
+                         r(t.fantasy_points_ppr, 1), r(t.expected_ppr, 1), r(t.surprise_z),
+                         r(t.impact_z), label, int(getattr(t, "news_flag", 0) or 0),
+                         int(getattr(t, "snap_limited", 0) or 0),
+                         props.get((t.player_id, t.game_id), 0),
+                         [r(t.team_spread, 1), r(t.team_margin, 0), r(t.total_line, 1), r(t.total_points, 0)],
+                         [r(t.n_tone_items, 0), r(t.critical_share), r(pos_share), r(t.spike)],
+                         evidence.get((t.player_id, t.game_id), 0),
+                         gid_index[t.game_id], _news(t), key_plays.get((t.player_id, t.game_id), 0),
+                         ([int(getattr(t, "gw_td", 0) or 0), int(getattr(t, "gw_drive", 0) or 0),
+                           getattr(t, "gw_score_type", None) if isinstance(getattr(t, "gw_score_type", None), str) else None,
+                           None if pd.isna(getattr(t, "clutch_drops", float("nan"))) else int(t.clutch_drops)]
+                          if (getattr(t, "gw_drive", 0) or 0) or (getattr(t, "clutch_drops", 0) or 0) > 0 else 0)])
+        games[int(season)] = rows
+
+    payload = {"players": player_list, "games": games, "gameMeta": game_list, "synthetic": bool(synthetic),
+               "markets": [[k, v[0], k in prop_lines.LOWER_IS_BETTER] for k, v in prop_lines.MARKETS.items()],
+               "sources": sources, "spikeThreshold": config.SPIKE_THRESHOLD,
+               "minToneItems": config.MIN_TONE_ITEMS,
+               "sportsbookLines": bool((long["line_source"] == "sportsbook").any()), "site": bool(site)}
+    data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    html = TEMPLATE.replace("__DATA__", data)
+    out = run_dir / "player_explorer.html"
+    out.write_text(html, encoding="utf-8")
+    print(f"Wrote {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    if site:
+        site_dir = config.ROOT / "site"
+        site_dir.mkdir(exist_ok=True)
+        (site_dir / "index.html").write_text(html, encoding="utf-8")
+        print(f"Wrote {site_dir / 'index.html'}: upload this file to GitHub Pages or itch.io (see README).")
+        if synthetic:
+            print("!! This page uses SYNTHETIC perception data (fake reactions and placeholder posts about real "
+                  "players). Fine for testing the upload; publish the real run before sharing it widely.")
+    return out
+
+
+TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player explorer: fantasy surprise vs. winning impact</title>
+<meta name="description" content="Explore how NFL players' fantasy points, efficiency, betting lines and public reaction line up, game by game, 2021-2026.">
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --fav: #257de0; --unfav: #ec4647; --neutral: #d4d4d4; --none: #b4b4b4; --unlabeled: #e2e2e2;
+  --accent: #257de0; --warn-bg: #fdecec; --warn-ink: #a12a2b;
+  --good-bg: #e3effc; --good-ink: #1757ac; --bad-bg: #fde7e7; --bad-ink: #a12a2b;
+}
+@media (prefers-color-scheme: dark) {
+  .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --fav: #338ced; --unfav: #eb6263; --neutral: #4a4a4a; --none: #6e6e6e; --unlabeled: #333333;
+    --accent: #338ced; --warn-bg: #3a1c1c; --warn-ink: #f2a3a3;
+    --good-bg: #17304f; --good-ink: #9cc8f5; --bad-bg: #3a1c1c; --bad-ink: #f2a3a3;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--page);
+  color: var(--text-primary); min-height: 100vh; padding: 20px 24px 40px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); font-size: 13px; margin: 0 0 14px; max-width: 900px; }
+.banner { background: var(--warn-bg); color: var(--warn-ink); border-radius: 8px; padding: 8px 12px;
+  font-size: 13px; font-weight: 600; margin-bottom: 14px; }
+.filters { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+.filters label { color: var(--text-secondary); display: inline-flex; gap: 6px; align-items: center; }
+select, input[type=search], button { font: inherit; font-size: 13px; color: var(--text-primary);
+  background: var(--surface-1); border: 1px solid var(--axis); border-radius: 6px; padding: 5px 8px; }
+input[type=search] { width: 220px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--text-secondary); }
+.seg { display: inline-flex; border: 1px solid var(--axis); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; }
+.seg button[aria-pressed=true] { background: var(--accent); color: #fff; }
+.pos-toggle { display: inline-flex; gap: 4px; }
+.pos-toggle label { border: 1px solid var(--axis); border-radius: 6px; padding: 4px 8px; color: var(--text-primary); cursor: pointer; }
+.pos-toggle input { margin: 0; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 470px; gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.chart-wrap { position: relative; }
+.zoom-ctl { position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; }
+.zoom-ctl button { min-width: 30px; height: 30px; padding: 0 8px; font-size: 15px; line-height: 1; }
+.zoom-ctl select { height: 30px; padding: 0 6px; }
+canvas { display: block; width: 100%; height: 620px; cursor: grab; touch-action: none; }
+canvas.dragging { cursor: grabbing; }
+.legend { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
+.key { display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.gradient { width: 120px; height: 8px; border-radius: 4px; display: inline-block; }
+.hint { font-size: 12px; color: var(--text-secondary); }
+.tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.12);
+  display: none; min-width: 170px; z-index: 5; }
+.tooltip .name { font-weight: 600; font-size: 13px; }
+.tooltip .meta { color: var(--text-secondary); margin-bottom: 6px; }
+.tooltip .row { display: flex; justify-content: space-between; gap: 12px; }
+.tooltip .row span:first-child { color: var(--text-secondary); }
+.tooltip .row span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.panel h2 { font-size: 16px; margin: 0 0 2px; }
+.panel .meta { color: var(--text-secondary); font-size: 13px; margin-bottom: 10px; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; }
+.stat .l { font-size: 11px; color: var(--text-secondary); }
+.stat .v { font-size: 16px; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:first-child, td:first-child, th.l, td.l { text-align: left; }
+th { color: var(--text-secondary); font-weight: 600; position: sticky; top: 0; background: var(--surface-1); cursor: pointer; user-select: none; }
+.scroll { max-height: 420px; overflow: auto; }
+.table-card { margin-top: 16px; }
+.table-card .scroll { max-height: 380px; }
+tbody tr { cursor: pointer; }
+tbody tr:hover, tbody tr:focus { background: var(--grid); outline: none; }
+tr.selected { background: var(--grid); font-weight: 600; }
+.react { display: inline-flex; align-items: center; gap: 5px; }
+.games-list tbody tr.open { background: var(--grid); }
+.games-list tr.detail { cursor: default; background: transparent !important; }
+.games-list tr.detail > td { white-space: normal; text-align: left; padding: 4px 4px 14px; }
+.detail-box { border-left: 3px solid var(--accent); padding: 2px 0 2px 10px; }
+.sec { font-size: 12px; font-weight: 600; margin: 10px 0 4px; }
+.sec:first-child { margin-top: 2px; }
+.kv { display: grid; grid-template-columns: 64px 1fr auto; gap: 4px 8px; align-items: center; font-size: 12px; }
+.kv .k { color: var(--text-secondary); }
+.chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; white-space: nowrap; }
+.chip.good { background: var(--good-bg); color: var(--good-ink); }
+.chip.bad { background: var(--bad-bg); color: var(--bad-ink); }
+.chip.flat { background: var(--grid); color: var(--text-secondary); }
+.lines-table { margin-top: 2px; }
+.lines-table th { position: static; cursor: default; }
+.lines-table td, .lines-table th { padding: 3px 5px; }
+.lines-table tr.biggest td { font-weight: 600; background: var(--good-bg); }
+.lines-table tr.biggest.miss td { background: var(--bad-bg); }
+.lines-table tr.biggest td:first-child { box-shadow: inset 3px 0 0 var(--text-primary); }
+.tag { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-secondary); margin-left: 6px; }
+.ev { border-top: 1px solid var(--grid); padding: 6px 0; font-size: 12px; }
+.ev .src { color: var(--text-secondary); margin-left: 6px; }
+.ev .txt { margin-top: 3px; }
+.ev a { color: var(--accent); }
+.small { font-size: 11px; color: var(--text-secondary); margin-top: 6px; }
+.credits { margin-top: 18px; font-size: 12px; color: var(--text-secondary); max-width: 1000px; line-height: 1.5; }
+.credits div + div { margin-top: 4px; }
+.credits b { color: var(--text-primary); font-weight: 600; }
+.games-list td, .games-list th { padding: 4px 4px; }
+.games-list tr.sub { cursor: pointer; }
+.games-list tr.sub > td { padding: 0 4px 5px; border-bottom: 1px solid var(--grid); white-space: normal; text-align: left; }
+.games-list tr.has-sub > td { border-bottom: 0; }
+.flags { display: flex; flex-wrap: wrap; gap: 4px; }
+.flag { font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 4px; white-space: nowrap; }
+.flag.news { background: var(--bad-bg); color: var(--bad-ink); }
+.flag.clutch { background: var(--good-bg); color: var(--good-ink); }
+.flag.clutch.miss { background: var(--bad-bg); color: var(--bad-ink); }
+.wl { font-weight: 600; }
+.result-head { font-size: 13px; font-weight: 600; margin: 2px 0 2px; }
+.news-box { background: var(--bad-bg); color: var(--bad-ink); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+.news-box div + div { margin-top: 4px; }
+.news-box b { font-weight: 600; }
+.play { border-top: 1px solid var(--grid); padding: 5px 0; font-size: 12px; }
+.play .when { color: var(--text-secondary); margin-left: 6px; }
+.play .desc { margin-top: 2px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 11px; }
+.links { display: grid; grid-template-columns: 1fr; gap: 3px; font-size: 12px; }
+.links a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Player explorer: fantasy surprise vs. winning impact</h1>
+  <p class="sub">Each dot is a player's season average (or a single game). Right = more fantasy points than expected before kickoff;
+    up = more winning impact from low-attention stats. Color shows how the public reacted, or how many of his lines he beat.
+    Pick a player, then click any game to see his lines (over/under), the spread and total, and the posts behind the reaction.</p>
+  <div id="banner" class="banner" hidden>SYNTHETIC TEST DATA: reaction colors, posts and off-field flags come from fake perception data and mean nothing. Positions, lines, injuries, trades, key plays and links are real nflverse data.</div>
+
+  <div class="filters" role="group" aria-label="Filters">
+    <label>Season <select id="season"></select></label>
+    <span class="seg" role="group" aria-label="View">
+      <button id="viewSeason" aria-pressed="true">Season averages</button>
+      <button id="viewGames" aria-pressed="false">Individual games</button>
+    </span>
+    <span class="pos-toggle" id="positions" aria-label="Positions"></span>
+    <label>Min games <select id="minGames"><option>1</option><option>3</option><option selected>6</option><option>10</option></select></label>
+    <label>Find a player <input id="search" type="search" list="names" placeholder="Type a name..." autocomplete="off"></label>
+    <datalist id="names"></datalist>
+    <button id="clear">Clear</button>
+    <label>Color by <select id="colorBy"><option value="reaction">Public reaction</option><option value="lines">Lines beaten</option></select></label>
+  </div>
+
+  <div class="layout">
+    <div class="card">
+      <div class="chart-wrap">
+        <canvas id="chart" role="img" aria-label="Scatter plot of fantasy surprise against winning impact"></canvas>
+        <div id="tip" class="tooltip" role="status"></div>
+        <div class="zoom-ctl"><select id="zoomSpeed" aria-label="Zoom speed"><option value="0.5">Slow zoom</option><option value="1">Normal zoom</option><option value="2">Fast zoom</option></select><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button><button id="zoomReset">Reset</button></div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="hint">Drag to pan. Two-finger scroll, pinch, or the mouse wheel to zoom (speed setting in the corner). Double-click to reset. Click a dot to see that player's games.</div>
+    </div>
+    <div class="card panel" id="panel" aria-live="polite"></div>
+  </div>
+
+  <div class="card table-card">
+    <div class="hint" id="tableCaption" style="margin-bottom:6px"></div>
+    <div class="scroll"><table id="table"><thead></thead><tbody></tbody></table></div>
+  </div>
+
+  <footer class="credits">
+    <div><b>About.</b> CSCI 4521 (machine learning) final project: how public reaction to NFL players lines up with fantasy points, betting lines and low-attention efficiency stats, 2021–2026. Not affiliated with the NFL, any team, or any sportsbook.</div>
+    <div><b>Data.</b> nflverse via nflreadpy (play-by-play, schedules and closing lines, rosters, injury reports, trades, Pro Football Reference advanced stats). FTN charting data, CC-BY-SA 4.0, credit FTN Data via nflverse. Attention and tone from Wikimedia pageviews, Reddit post-game threads (via Arctic Shift) and the YouTube Data API. Player prop lines are pre-game estimates, not sportsbook lines.</div>
+  </footer>
+</div>
+
+<script type="application/json" id="data">__DATA__</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById("data").textContent);
+  const PLAYERS = DATA.players;               // [name, position]
+  const POSITIONS = ["QB", "RB", "WR", "TE"];
+  const LABEL_NAMES = {1: "Favorable", 2: "Unfavorable", 0: "No reaction", "-1": "Not labeled"};
+  const SHORT_NAMES = {1: "Favorable", 2: "Unfavorable", 0: "None", "-1": "\u2013"};
+  const root = document.querySelector(".viz-root");
+  const canvas = document.getElementById("chart"), ctx = canvas.getContext("2d");
+  const tip = document.getElementById("tip");
+  const state = { season: null, view: "season", positions: new Set(POSITIONS), minGames: 6,
+                  selected: null, filter: "", sortKey: "z", sortDir: -1, points: [], domain: null,
+                  colorBy: "reaction", openWeek: null };
+  if (DATA.synthetic) document.getElementById("banner").hidden = false;
+
+  // ---------- helpers
+  const el = (tag, attrs = {}, text) => { const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text; return e; };
+  const cssVar = name => getComputedStyle(root).getPropertyValue(name).trim();
+  const fmt = (v, d = 2) => v == null || Number.isNaN(v) ? "-" : (v > 0 ? "+" : "") + v.toFixed(d);
+  const fmtPlain = (v, d = 1) => v == null || Number.isNaN(v) ? "-" : v.toFixed(d);
+  const pct = v => v == null || Number.isNaN(v) ? "-" : Math.round(v * 100) + "%";
+  function hexToRgb(h) { h = h.replace("#", ""); return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16)); }
+  function mix(a, b, t) { const A = hexToRgb(a), B = hexToRgb(b);
+    return "rgb(" + A.map((x, i) => Math.round(x + (B[i] - x) * t)).join(",") + ")"; }
+  function divergingColor(net, span = 0.5) {   // red (-span) -> neutral gray (0) -> blue (+span)
+    if (net == null || Number.isNaN(net)) return cssVar("--unlabeled");
+    const t = Math.max(-1, Math.min(1, net / span));
+    return t < 0 ? mix(cssVar("--neutral"), cssVar("--unfav"), -t) : mix(cssVar("--neutral"), cssVar("--fav"), t);
+  }
+  const avgColor = a => state.colorBy === "lines" ? divergingColor(a.netBeat, 1.5) : divergingColor(a.net);
+  const gameColor = g => state.colorBy === "lines" ? divergingColor(g.netBeat, 3) : labelColor(g.label);
+  function labelColor(l) { return l === 1 ? cssVar("--fav") : l === 2 ? cssVar("--unfav") : l === 0 ? cssVar("--none") : cssVar("--unlabeled"); }
+
+  // ---------- data shaping
+  const MARKETS = DATA.markets, SOURCES = DATA.sources;      // [key, name, lowerIsBetter]
+  const games = s => DATA.games[s].map(r => { const props = r[11] || null;
+    const beat = props ? props.filter(p => p[3] > 0).length : null, missed = props ? props.filter(p => p[3] < 0).length : null;
+    return { pid: r[0], week: r[1], team: r[2], opp: r[3], ppr: r[4], exp: r[5], z: r[6], impact: r[7], label: r[8],
+      newsFlag: r[9], snap: r[10], props, gl: r[12], tone: r[13], ev: r[14] || null,
+      meta: DATA.gameMeta[r[15]], news: r[16] || null, keys: r[17] || null, clutch: r[18] || null,
+      beat, nLines: props ? props.length : 0, netBeat: props ? beat - missed : null, ...score(r[12]) }; });
+  function score(gl) {      // team score, opponent score and W/L from the margin and total points
+    const [, margin, , pts] = gl || [];
+    if (margin == null || pts == null) return { wl: null };
+    return { ts: (pts + margin) / 2, os: (pts - margin) / 2, wl: margin > 0 ? "W" : margin < 0 ? "L" : "T" };
+  }
+  // short tags for a game's news and clutch moments
+  function newsTags(g) {
+    const n = g.news || {}, out = [];
+    if (n.inj) out.push(["Injury report", "news"]);
+    if (n.hurt) out.push(["Hurt during game", "news"]);
+    if (n.trade) out.push(["Traded", "news"]);
+    if (n.newteam) out.push([`New team (was ${n.newteam})`, "news"]);
+    if (n.ret) out.push(["Back from absence", "news"]);
+    if (n.snap) out.push([`Snap-limited ${Math.round(n.snap[0] * 100)}%`, "news"]);
+    if (n.offpre || n.offpost) out.push(["Off-field news", "news"]);
+    if (g.clutch) { const [td, drive, kind, drops] = g.clutch;
+      if (td) out.push(["\u2605 Game-winning TD", "clutch"]);
+      else if (drive) out.push([`\u2605 Game-winning ${kind === "FG" ? "FG " : ""}drive`, "clutch"]);
+      if (drops) out.push([`Clutch drop${drops > 1 ? "s" : ""} (${drops})`, "clutch miss"]); }
+    return out;
+  }
+  const cache = {};
+  function seasonData(s) {
+    if (cache[s]) return cache[s];
+    const g = games(s), byPlayer = new Map();
+    for (const row of g) { if (!byPlayer.has(row.pid)) byPlayer.set(row.pid, []); byPlayer.get(row.pid).push(row); }
+    const avgs = [];
+    for (const [pid, rows] of byPlayer) {
+      const scored = rows.filter(r => r.z != null && r.impact != null);
+      if (!scored.length) continue;
+      const labeled = rows.filter(r => r.label >= 0);
+      const teams = {}; rows.forEach(r => teams[r.team] = (teams[r.team] || 0) + 1);
+      const mean = (arr, k) => arr.reduce((a, r) => a + r[k], 0) / arr.length;
+      const fav = labeled.length ? labeled.filter(r => r.label === 1).length / labeled.length : null;
+      const unf = labeled.length ? labeled.filter(r => r.label === 2).length / labeled.length : null;
+      const lined = rows.filter(r => r.props), nLines = lined.reduce((t, r) => t + r.nLines, 0);
+      avgs.push({ pid, name: PLAYERS[pid][0], pos: PLAYERS[pid][1],
+        team: Object.entries(teams).sort((a, b) => b[1] - a[1])[0][0], games: rows.length,
+        ppr: mean(rows.filter(r => r.ppr != null), "ppr"), z: mean(scored, "z"), impact: mean(scored, "impact"),
+        fav, unf, net: fav == null ? null : fav - unf,
+        beatShare: nLines ? lined.reduce((t, r) => t + r.beat, 0) / nLines : null,
+        netBeat: lined.length ? mean(lined, "netBeat") : null, rows });
+    }
+    return (cache[s] = { games: g, avgs, byPid: new Map(avgs.map(a => [a.pid, a])) });
+  }
+  function visibleAverages() {
+    const d = seasonData(state.season);
+    return d.avgs.filter(a => state.positions.has(a.pos) && a.games >= state.minGames);
+  }
+  function visibleGames() {
+    const d = seasonData(state.season);
+    return d.games.filter(g => state.positions.has(PLAYERS[g.pid][1]) && g.z != null && g.impact != null);
+  }
+
+  // ---------- controls
+  const seasons = Object.keys(DATA.games).map(Number).sort();
+  const seasonSel = document.getElementById("season");
+  seasons.forEach(s => seasonSel.appendChild(el("option", { value: s }, String(s))));
+  state.season = seasons[seasons.length - 1];
+  seasonSel.value = state.season;
+  const posBox = document.getElementById("positions");
+  POSITIONS.forEach(p => { const lab = el("label"); const cb = el("input", { type: "checkbox", value: p });
+    cb.checked = true; lab.appendChild(cb); lab.appendChild(document.createTextNode(" " + p)); posBox.appendChild(lab);
+    cb.addEventListener("change", () => { cb.checked ? state.positions.add(p) : state.positions.delete(p); refresh(true); }); });
+  seasonSel.addEventListener("change", () => { state.season = +seasonSel.value; refresh(true); });
+  document.getElementById("minGames").addEventListener("change", e => { state.minGames = +e.target.value; refresh(false); });
+  const vS = document.getElementById("viewSeason"), vG = document.getElementById("viewGames");
+  function setView(v) { state.view = v; vS.setAttribute("aria-pressed", v === "season"); vG.setAttribute("aria-pressed", v === "games"); refresh(true); }
+  vS.addEventListener("click", () => setView("season"));
+  vG.addEventListener("click", () => setView("games"));
+  const search = document.getElementById("search");
+  search.addEventListener("input", () => { state.filter = search.value.trim().toLowerCase(); renderTable();
+    const exact = seasonData(state.season).avgs.find(a => a.name.toLowerCase() === state.filter);
+    if (exact) select(exact.pid, true); });
+  search.addEventListener("keydown", e => { if (e.key === "Enter") {
+    const m = seasonData(state.season).avgs.filter(a => a.name.toLowerCase().includes(state.filter));
+    if (m.length) select(m[0].pid, true); } });
+  document.getElementById("clear").addEventListener("click", () => { search.value = ""; state.filter = ""; state.selected = null; refresh(false); });
+  document.getElementById("colorBy").addEventListener("change", e => { state.colorBy = e.target.value; draw(); });
+
+  // ---------- chart geometry
+  const M = { l: 58, r: 18, t: 18, b: 48 };
+  let W = 0, H = 0, dpr = 1;
+  function resize() { dpr = window.devicePixelRatio || 1; const rect = canvas.getBoundingClientRect();
+    W = rect.width; H = rect.height; canvas.width = W * dpr; canvas.height = H * dpr; draw(); }
+  function fitDomain() {
+    const pts = state.view === "season" ? visibleAverages() : visibleGames();
+    if (!pts.length) return { x: [-2, 2], y: [-2, 2] };
+    const xs = pts.map(p => p.z), ys = pts.map(p => p.impact);
+    const pad = (lo, hi) => { const r = (hi - lo) || 1; return [lo - r * 0.08, hi + r * 0.08]; };
+    return { x: pad(Math.min(...xs), Math.max(...xs)), y: pad(Math.min(...ys), Math.max(...ys)) };
+  }
+  const plotW = () => W - M.l - M.r, plotH = () => H - M.t - M.b;
+  const sx = v => M.l + (v - state.domain.x[0]) / (state.domain.x[1] - state.domain.x[0]) * plotW();
+  const sy = v => M.t + plotH() - (v - state.domain.y[0]) / (state.domain.y[1] - state.domain.y[0]) * plotH();
+  const ix = px => state.domain.x[0] + (px - M.l) / plotW() * (state.domain.x[1] - state.domain.x[0]);
+  const iy = py => state.domain.y[0] + (M.t + plotH() - py) / plotH() * (state.domain.y[1] - state.domain.y[0]);
+  function ticks(lo, hi, n = 6) { const raw = (hi - lo) / n, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 5, 10].map(m => m * p).find(s => s >= raw); const out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10)); return out; }
+
+  function draw() {
+    if (!W) return;
+    if (!state.domain) state.domain = fitDomain();
+    const c = ctx; c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+    const surface = cssVar("--surface-1"), ink = cssVar("--text-primary"), ink2 = cssVar("--text-secondary");
+    c.font = "12px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    // grid + ticks
+    c.strokeStyle = cssVar("--grid"); c.lineWidth = 1; c.fillStyle = ink2;
+    c.textAlign = "center"; c.textBaseline = "top";
+    for (const t of ticks(...state.domain.x)) { const x = Math.round(sx(t)) + 0.5;
+      c.beginPath(); c.moveTo(x, M.t); c.lineTo(x, M.t + plotH()); c.stroke(); c.fillText(t.toFixed(1), x, M.t + plotH() + 6); }
+    c.textAlign = "right"; c.textBaseline = "middle";
+    for (const t of ticks(...state.domain.y)) { const y = Math.round(sy(t)) + 0.5;
+      c.beginPath(); c.moveTo(M.l, y); c.lineTo(M.l + plotW(), y); c.stroke(); c.fillText(t.toFixed(1), M.l - 8, y); }
+    // zero lines
+    c.strokeStyle = cssVar("--axis");
+    if (state.domain.x[0] < 0 && state.domain.x[1] > 0) { const x = Math.round(sx(0)) + 0.5; c.beginPath(); c.moveTo(x, M.t); c.lineTo(x, M.t + plotH()); c.stroke(); }
+    if (state.domain.y[0] < 0 && state.domain.y[1] > 0) { const y = Math.round(sy(0)) + 0.5; c.beginPath(); c.moveTo(M.l, y); c.lineTo(M.l + plotW(), y); c.stroke(); }
+    // axis titles + quadrant names
+    c.fillStyle = ink2; c.textAlign = "center"; c.textBaseline = "bottom";
+    c.fillText("Fantasy surprise (z): below expected  ←  →  above expected", M.l + plotW() / 2, H - 4);
+    c.save(); c.translate(14, M.t + plotH() / 2); c.rotate(-Math.PI / 2); c.textBaseline = "middle";
+    c.fillText("Winning impact (z): less  ←  →  more", 0, 0); c.restore();
+    c.textAlign = "left"; c.textBaseline = "top"; c.fillText("Efficient, below-expected points", M.l + 8, M.t + 6);
+    c.textAlign = "right"; c.textBaseline = "bottom"; c.fillText("Above-expected points, less efficient", M.l + plotW() - 8, M.t + plotH() - 6);
+
+    c.save(); c.beginPath(); c.rect(M.l, M.t, plotW(), plotH()); c.clip();
+    const sel = state.selected;
+    state.points = [];
+    const dot = (x, y, r, fill, alpha = 1, ringColor = surface, ringW = 2) => {
+      c.globalAlpha = alpha; c.beginPath(); c.arc(x, y, r, 0, 2 * Math.PI);
+      c.lineWidth = ringW; c.strokeStyle = ringColor; c.stroke(); c.fillStyle = fill; c.fill(); c.globalAlpha = 1; };
+    if (state.view === "season") {
+      const avgs = visibleAverages();
+      for (const a of avgs) { const x = sx(a.z), y = sy(a.impact);
+        dot(x, y, 4.5, avgColor(a), sel != null && sel !== a.pid ? 0.25 : 1);
+        state.points.push({ x, y, kind: "avg", d: a }); }
+      if (sel != null) { const a = seasonData(state.season).byPid.get(sel);
+        if (a) { for (const g of a.rows.filter(r => r.z != null && r.impact != null)) {
+            const x = sx(g.z), y = sy(g.impact);
+            const open = g.week === state.openWeek;
+            if (g.newsFlag) c.setLineDash([2, 2]);      // dashed ring = news week
+            c.beginPath(); c.arc(x, y, open ? 6 : 4, 0, 2 * Math.PI); c.lineWidth = open ? 3 : 2; c.strokeStyle = gameColor(g); c.stroke();
+            c.setLineDash([]);
+            state.points.push({ x, y, kind: "game", d: g }); }
+          dot(sx(a.z), sy(a.impact), 7, avgColor(a), 1, ink, 2); } }
+    } else {
+      for (const g of visibleGames()) { const x = sx(g.z), y = sy(g.impact);
+        const faded = sel != null && sel !== g.pid;
+        dot(x, y, 3.5, gameColor(g), faded ? 0.15 : 0.9, surface, 1);
+        state.points.push({ x, y, kind: "game", d: g }); }
+      if (sel != null) for (const p of state.points.filter(p => p.d.pid === sel))
+        dot(p.x, p.y, p.d.week === state.openWeek ? 7 : 5, gameColor(p.d), 1, ink, p.d.week === state.openWeek ? 3 : 2);
+    }
+    c.restore();
+    // selective labels: the selected player, or the most extreme season averages
+    c.fillStyle = ink; c.font = "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif"; c.textBaseline = "bottom";
+    const boxes = [];      // placed label rectangles, so labels never overprint each other
+    const labelAt = (name, x, y, force = false) => {
+      if (x < M.l || x > M.l + plotW() || y < M.t || y > M.t + plotH()) return false;
+      const w = c.measureText(name).width, right = x > M.l + plotW() * 0.8;
+      const bx = right ? x - 9 - w : x + 9, by = y - 18, box = [bx - 2, by - 2, bx + w + 2, by + 16];
+      if (!force && boxes.some(b => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) return false;
+      boxes.push(box); c.textAlign = right ? "right" : "left"; c.fillText(name, x + (right ? -9 : 9), y - 4); return true; };
+    if (sel != null) { const a = seasonData(state.season).byPid.get(sel);
+      if (a && state.view === "season") labelAt(a.name, sx(a.z), sy(a.impact), true);
+      else if (a) { const pts = state.points.filter(p => p.d.pid === sel); if (pts.length) labelAt(a.name, pts[0].x, pts[0].y, true); } }
+    else if (state.view === "season") {
+      const avgs = visibleAverages(), xr = (state.domain.x[1] - state.domain.x[0]), yr = (state.domain.y[1] - state.domain.y[0]);
+      let placed = 0;
+      for (const a of [...avgs].sort((p, q) => (Math.abs(q.z) / xr + Math.abs(q.impact) / yr) - (Math.abs(p.z) / xr + Math.abs(p.impact) / yr))) {
+        if (labelAt(a.name, sx(a.z), sy(a.impact)) && ++placed >= 8) break; }
+    }
+    renderLegend();
+  }
+
+  function renderLegend() {
+    const lg = document.getElementById("legend"); lg.replaceChildren();
+    const gradient = (lo, hi) => { const k = el("span", { class: "key" }); k.appendChild(el("span", {}, lo));
+      const g = el("span", { class: "gradient" });
+      g.style.background = `linear-gradient(90deg, ${cssVar("--unfav")}, ${cssVar("--neutral")}, ${cssVar("--fav")})`;
+      k.appendChild(g); k.appendChild(el("span", {}, hi)); lg.appendChild(k); };
+    if (state.colorBy === "lines") {
+      gradient("Missed most of his lines", state.view === "season" ? "Beat most  (lines beaten minus missed, per game)"
+                                                             : "Beat most  (lines beaten minus missed)");
+      if (state.view === "season" && state.selected != null) lg.appendChild(el("span", {}, "Rings = his individual games"));
+      const k = el("span", { class: "key" }), d = el("span", { class: "dot" }); d.style.background = cssVar("--unlabeled");
+      k.appendChild(d); k.appendChild(el("span", {}, "No lines")); lg.appendChild(k);
+      return;
+    }
+    if (state.view === "season") gradient("Mostly unfavorable", "Mostly favorable  (favorable share minus unfavorable share)");
+    const items = state.view === "season" && state.selected == null ? [] : [[1], [2], [0], [-1]];
+    if (state.view === "season" && state.selected != null) lg.appendChild(el("span", {}, "Rings = his individual games (dashed = news week):"));
+    for (const [l] of items) { const k = el("span", { class: "key" }); const d = el("span", { class: "dot" });
+      d.style.background = labelColor(l); k.appendChild(d); k.appendChild(el("span", {}, LABEL_NAMES[l])); lg.appendChild(k); }
+  }
+
+  // ---------- interaction: hover, click, zoom, pan
+  function nearest(px, py) { let best = null, bd = 24 * 24;     // 24px hit radius
+    for (const p of state.points) { const d = (p.x - px) ** 2 + (p.y - py) ** 2; if (d < bd) { bd = d; best = p; } } return best; }
+  function showTip(p, px, py) {
+    tip.replaceChildren();
+    const row = (k, v) => { const r = el("div", { class: "row" }); r.appendChild(el("span", {}, k)); r.appendChild(el("span", {}, v)); tip.appendChild(r); };
+    if (p.kind === "avg") { const a = p.d;
+      tip.appendChild(el("div", { class: "name" }, a.name)); tip.appendChild(el("div", { class: "meta" }, `${a.pos} · ${a.team} · ${a.games} games`));
+      row("Avg PPR points", fmtPlain(a.ppr)); row("Fantasy surprise", fmt(a.z)); row("Winning impact", fmt(a.impact));
+      row("Favorable", pct(a.fav)); row("Unfavorable", pct(a.unf)); row("Lines beaten", pct(a.beatShare));
+    } else { const g = p.d;
+      tip.appendChild(el("div", { class: "name" }, PLAYERS[g.pid][0]));
+      tip.appendChild(el("div", { class: "meta" }, `Week ${g.week} · ${g.team} vs ${g.opp}`));
+      row("PPR points", fmtPlain(g.ppr)); row("Expected", fmtPlain(g.exp)); row("Fantasy surprise", fmt(g.z));
+      row("Winning impact", fmt(g.impact)); row("Reaction", LABEL_NAMES[g.label]);
+      if (g.props) { row("Lines beaten", `${g.beat} of ${g.nLines}`);
+        const big = g.props.find(q => q[4]); if (big) row("Biggest swing", `${MARKETS[big[0]][1]} ${big[2] > big[1] ? "over" : "under"}`); }
+      if (g.wl) row("Result", `${g.wl} ${g.ts}\u2013${g.os}`);
+      const tags = newsTags(g); if (tags.length) row("This week", tags.map(t => t[0]).join(", ")); }
+    tip.style.display = "block";
+    const wrap = canvas.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight;
+    tip.style.left = Math.min(px + 14, wrap.width - tw - 4) + "px"; tip.style.top = Math.max(4, py - th - 10) + "px";
+  }
+  let drag = null;
+  canvas.addEventListener("pointerdown", e => { drag = { x: e.offsetX, y: e.offsetY, d: JSON.parse(JSON.stringify(state.domain)), moved: false };
+    canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener("pointermove", e => {
+    if (drag) { const dx = e.offsetX - drag.x, dy = e.offsetY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; canvas.classList.add("dragging"); tip.style.display = "none";
+        const ux = (drag.d.x[1] - drag.d.x[0]) / plotW(), uy = (drag.d.y[1] - drag.d.y[0]) / plotH();
+        state.domain = { x: drag.d.x.map(v => v - dx * ux), y: drag.d.y.map(v => v + dy * uy) }; draw(); }
+      return; }
+    const p = nearest(e.offsetX, e.offsetY); p ? showTip(p, e.offsetX, e.offsetY) : (tip.style.display = "none");
+  });
+  canvas.addEventListener("pointerup", e => { const wasDrag = drag && drag.moved; drag = null; canvas.classList.remove("dragging");
+    if (!wasDrag) { const p = nearest(e.offsetX, e.offsetY);
+      if (p) select(p.d.pid, false, p.kind === "game" ? p.d.week : null); } });
+  canvas.addEventListener("pointerleave", () => { tip.style.display = "none"; });
+  canvas.addEventListener("dblclick", () => { state.domain = null; draw(); });
+  function zoomAt(px, py, f) { const cx = ix(px), cy = iy(py);
+    state.domain = { x: state.domain.x.map(v => cx + (v - cx) * f), y: state.domain.y.map(v => cy + (v - cy) * f) }; draw(); }
+  // Two-finger scroll / mouse wheel and trackpad pinch both zoom. Each step is capped, so fast
+  // trackpad gestures don't jump; a pinch sends small steps (with ctrlKey) so it gets more per step.
+  let zoomSpeed = 1;
+  try { zoomSpeed = +localStorage.getItem("explorerZoomSpeed") || 1; } catch (err) {}
+  const speedSel = document.getElementById("zoomSpeed"); speedSel.value = String(zoomSpeed);
+  speedSel.addEventListener("change", () => { zoomSpeed = +speedSel.value;
+    try { localStorage.setItem("explorerZoomSpeed", speedSel.value); } catch (err) {} });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? H : 1;
+    const dy = Math.max(-50, Math.min(50, e.deltaY * unit));
+    const k = (e.ctrlKey ? 0.01 : 0.002) * zoomSpeed;
+    zoomAt(e.offsetX, e.offsetY, Math.exp(dy * k)); }, { passive: false });
+  const centerZoom = f => zoomAt(M.l + plotW() / 2, M.t + plotH() / 2, f);
+  document.getElementById("zoomIn").addEventListener("click", () => centerZoom(1 / 1.3));
+  document.getElementById("zoomOut").addEventListener("click", () => centerZoom(1.3));
+  document.getElementById("zoomReset").addEventListener("click", () => { state.domain = null; draw(); });
+
+  function select(pid, center, week = null) {
+    const a = seasonData(state.season).byPid.get(pid);
+    if (pid !== state.selected || week != null) {    // open the clicked game, else his latest game
+      state.openWeek = week != null ? week : (a && a.rows.length ? a.rows[a.rows.length - 1].week : null); }
+    state.selected = pid;
+    if (center && a) {       // zoom so the season average and every one of his games are in view
+      const full = fitDomain(), pts = a.rows.filter(r => r.z != null && r.impact != null);
+      const xs = [a.z, ...pts.map(r => r.z)], ys = [a.impact, ...pts.map(r => r.impact)];
+      const span = (lo, hi, fl) => { const minW = (fl[1] - fl[0]) * 0.35, mid = (lo + hi) / 2, w = Math.max((hi - lo) * 1.25, minW);
+        return [mid - w / 2, mid + w / 2]; };
+      state.domain = { x: span(Math.min(...xs), Math.max(...xs), full.x), y: span(Math.min(...ys), Math.max(...ys), full.y) }; }
+    draw(); renderPanel(); renderTable();
+  }
+
+  // ---------- side panel: the selected player's games, each with an expandable detail
+  const chip = (text, cls) => el("span", { class: "chip " + cls }, text);
+  const compact = n => { if (n == null) return ""; const a = Math.abs(n);
+    return a >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M" : a >= 1e3 ? (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K" : String(n); };
+  const lineTxt = v => Number.isInteger(v) ? String(v) : v.toFixed(1);
+  const sec = (box, text) => box.appendChild(el("div", { class: "sec" }, text));
+
+  function gameDetail(g) {
+    const box = el("div", { class: "detail-box" });
+    const P = PLAYERS[g.pid];
+    box.appendChild(el("div", { class: "result-head" }, g.wl
+      ? `Week ${g.week}: ${g.team} ${g.ts}, ${g.opp} ${g.os} \u2014 ${g.wl === "W" ? "won" : g.wl === "L" ? "lost" : "tied"}`
+      : `Week ${g.week}: ${g.team} vs ${g.opp}`));
+    // 1. news that week, highlighted
+    if (g.news) {
+      sec(box, "News this week");
+      const nb = el("div", { class: "news-box" }), n = g.news;
+      const line = (label, text) => { const d = el("div"); d.appendChild(el("b", {}, label + ": ")); d.appendChild(document.createTextNode(text)); nb.appendChild(d); };
+      if (n.inj) line("Injury report", n.inj);
+      if (n.hurt) line("Hurt during the game", n.hurt);
+      if (n.trade) line("Trade", n.trade);
+      if (n.newteam) line("New team", `first games with ${g.team} after playing for ${n.newteam} this season`);
+      if (n.ret) line("Returning", `missed week ${n.ret}`);
+      if (n.snap) line("Snap limit", `played ${Math.round(n.snap[0] * 100)}% of snaps vs his usual ${Math.round(n.snap[1] * 100)}%`);
+      if (n.offpre) line("Off-field", "his Wikipedia views jumped in the days before the game (possible off-field story)");
+      if (n.offpost) line("Off-field", "over a quarter of posts about him used off-field words (contract, arrest, holdout, ...)");
+      box.appendChild(nb);
+      box.appendChild(el("div", { class: "small" }, "News weeks are left out of the Q4 spike test, since the news, not the game, may explain the reaction."));
+    }
+    // 2. clutch and key plays, with the play-by-play description
+    if (g.keys) {
+      sec(box, "Key plays");
+      for (const [kind, q, time, desc, wpa] of g.keys) {
+        const it = el("div", { class: "play" });
+        const gw = kind.startsWith("Game-winning") || kind.startsWith("On the game-winning");
+        it.appendChild(chip((gw ? "\u2605 " : "") + kind, gw || kind === "Biggest play" ? "good" : "bad"));
+        it.appendChild(el("span", { class: "when" }, `${q === 5 ? "OT" : q ? "Q" + q : ""} ${time}${wpa != null ? " \u00b7 win prob " + (wpa > 0 ? "+" : "") + Math.round(wpa * 100) + " pts" : ""}`));
+        it.appendChild(el("div", { class: "desc" }, desc));
+        box.appendChild(it);
+      }
+      box.appendChild(el("div", { class: "small" }, "Clutch = last 5 minutes of the 4th quarter or overtime, one-score game. The impact model gets game-winning TDs, game-winning drives and clutch drops as their own inputs, so it learns how much extra they're worth."));
+    }
+    // 3. game lines: spread and total (real closing lines from nflverse)
+    sec(box, "Game lines");
+    const [spread, margin, total, points] = g.gl || [];
+    const kv = el("div", { class: "kv" });
+    const kvRow = (k, v, c) => { kv.appendChild(el("span", { class: "k" }, k)); kv.appendChild(el("span", {}, v)); kv.appendChild(c || el("span")); };
+    if (spread != null && margin != null) {
+      const sp = spread > 0 ? `${g.team} −${lineTxt(spread)}` : spread < 0 ? `${g.team} +${lineTxt(-spread)}` : `${g.team} pick'em`;
+      const res = margin > 0 ? `won by ${margin}` : margin < 0 ? `lost by ${-margin}` : "tied";
+      const ats = margin - spread;
+      kvRow("Spread", `${sp} · ${res}`, chip(ats > 0 ? "Covered" : ats < 0 ? "Didn't cover" : "Push", ats > 0 ? "good" : ats < 0 ? "bad" : "flat"));
+    }
+    if (total != null && points != null)
+      kvRow("Total", `O/U ${lineTxt(total)} · ${points} points scored`,
+            chip(points > total ? "▲ Over" : points < total ? "▼ Under" : "Push", "flat"));
+    if (!kv.children.length) kvRow("", "No closing lines for this game.");
+    box.appendChild(kv);
+
+    // 2. his player lines, biggest swing highlighted
+    sec(box, "His lines");
+    if (!g.props) {
+      box.appendChild(el("div", { class: "small" }, "No lines: fewer than 3 earlier games, or too little volume for a book to post one."));
+    } else {
+      const t = el("table", { class: "lines-table" }), hr = el("tr");
+      [["Stat", "l"], ["Line"], ["Actual"], ["Result", "l"]].forEach(([h, c]) => hr.appendChild(el("th", c ? { class: c } : {}, h)));
+      const th = el("thead"); th.appendChild(hr); t.appendChild(th);
+      const tb = el("tbody");
+      for (const [mi, line, actual, beat, big, book] of g.props) {
+        const [key, name, lower] = MARKETS[mi], tr = el("tr");
+        if (big) tr.className = "biggest" + (beat < 0 ? " miss" : "");
+        const stat = el("td", { class: "l" }, name + (book ? " †" : ""));
+        if (big) stat.appendChild(el("span", { class: "tag" }, "Biggest swing"));
+        tr.appendChild(stat);
+        let res;
+        if (key === "anytime_td") {
+          tr.appendChild(el("td", {}, "Yes/No")); tr.appendChild(el("td", {}, actual > 0 ? "Yes" : "No"));
+          res = chip(actual > 0 ? "▲ Scored" : "▼ No TD", actual > 0 ? "good" : "bad");
+        } else {
+          tr.appendChild(el("td", {}, lineTxt(line))); tr.appendChild(el("td", {}, lineTxt(actual)));
+          const word = actual > line ? "▲ Over" : actual < line ? "▼ Under" : "Push";
+          res = chip(word + (lower && actual !== line ? (actual > line ? " (bad)" : " (good)") : ""), beat > 0 ? "good" : beat < 0 ? "bad" : "flat");
+        }
+        const rc = el("td", { class: "l" }); rc.appendChild(res); tr.appendChild(rc); tb.appendChild(tr);
+      }
+      t.appendChild(tb); box.appendChild(t);
+      box.appendChild(el("div", { class: "small" }, (DATA.sportsbookLines ? "† = sportsbook line; the rest are " : "Lines are ") +
+        "pre-game estimates from his previous 6 games (rounded to .5), not sportsbook lines. " +
+        `He beat ${g.beat} of ${g.nLines}. Biggest swing = furthest from its line, in that stat's usual spread.`));
+    }
+
+    // 3. why the reaction label came out the way it did
+    const [items, crit, pos, spike] = g.tone || [];
+    const thr = Math.exp(DATA.spikeThreshold), mult = spike == null ? null : Math.exp(spike);
+    sec(box, `Reaction: ${LABEL_NAMES[g.label]}`);
+    const facts = [];
+    if (mult != null) facts.push(`Attention was ${mult.toFixed(1)}× his normal (a reaction needs ${thr.toFixed(1)}×).`);
+    if (items) facts.push(`${items} posts and Shorts with tone words: ${pct(crit)} critical, ${pct(pos)} positive.`);
+    if (g.label === -1) facts.push(mult == null ? "No attention data for this game." : mult < thr ? "" :
+      items < DATA.minToneItems ? `Too few posts (under ${DATA.minToneItems}) to judge the tone.` : "Tone was mixed (net between −0.2 and +0.2), so no label.");
+    if (g.label === 1 || g.label === 2) facts.push(`Net tone ${fmt(pos - crit)} → ${LABEL_NAMES[g.label].toLowerCase()}.`);
+    for (const f of facts.filter(Boolean)) box.appendChild(el("div", { style: "font-size:12px;margin:2px 0" }, f));
+    if (g.ev) {
+      sec(box, "Posts and videos behind it");
+      for (const [si, text, url, eng, isViews, push] of g.ev) {
+        const it = el("div", { class: "ev" });
+        it.appendChild(chip(push > 0 ? "▲ Positive" : push < 0 ? "▼ Critical" : "Off-field", push > 0 ? "good" : push < 0 ? "bad" : "flat"));
+        it.appendChild(el("span", { class: "src" }, `${SOURCES[si]}${eng != null ? " · " + compact(eng) + (isViews ? " views" : " points") : ""}`));
+        const tx = el("div", { class: "txt" });
+        const linkText = text || (SOURCES[si].startsWith("YouTube") ? "Open the Short on YouTube" : "Open the comment on Reddit");
+        if (url) { const a = el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, linkText); tx.appendChild(a); }
+        else tx.textContent = text;
+        it.appendChild(tx); box.appendChild(it);
+      }
+      box.appendChild(el("div", { class: "small" }, "Top 5: items pushing the same way as the label first, then the most seen." +
+        (DATA.site ? "" : " Every item is in data/processed/evidence.parquet.")));
+    } else if (g.label === 1 || g.label === 2) {
+      box.appendChild(el("div", { class: "small" }, "No posts saved for this game yet. They appear here after the Reddit and YouTube collectors run."));
+    }
+    if (DATA.synthetic && g.ev) box.appendChild(el("div", { class: "small" }, "These are placeholders: the synthetic run has no real posts, so there are no links yet."));
+
+    // 6. sources: links to the real data behind this game
+    sec(box, "Sources");
+    const links = el("div", { class: "links" });
+    const link = (text, url) => links.appendChild(el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text));
+    const [gid, pfrGame, espnGame, gameday, threads] = g.meta || [];
+    if (pfrGame) link("Box score (Pro Football Reference)", `https://www.pro-football-reference.com/boxscores/${pfrGame}.htm`);
+    if (espnGame) { link("Game recap (ESPN)", `https://www.espn.com/nfl/game/_/gameId/${espnGame}`);
+                    link("Play-by-play (ESPN)", `https://www.espn.com/nfl/playbyplay/_/gameId/${espnGame}`); }
+    if (P[2]) link(`${P[0]} game log ${state.season} (Pro Football Reference)`, `https://www.pro-football-reference.com/players/${P[2][0].toUpperCase()}/${P[2]}/gamelog/${state.season}/`);
+    if (P[3]) link(`${P[0]} player page (ESPN)`, `https://www.espn.com/nfl/player/_/id/${P[3]}`);
+    if (P[4] && gameday) {
+      const d0 = new Date(gameday + "T12:00:00Z"), iso = d => d.toISOString().slice(0, 10);
+      const start = new Date(d0.getTime() - 14 * 864e5), end = new Date(d0.getTime() + 7 * 864e5);
+      link("Wikipedia pageviews around the game", `https://pageviews.wmcloud.org/?project=en.wikipedia.org&platform=all-access&agent=user&redirects=0&start=${iso(start)}&end=${iso(end)}&pages=${encodeURIComponent(P[4].replace(/ /g, "_"))}`);
+    }
+    for (const [sub, tid, title] of threads || [])
+      link(`r/${sub}: ${title || "post-game thread"}`, `https://www.reddit.com/r/${sub}/comments/${tid}/`);
+    box.appendChild(links);
+    const missing = [];
+    if (!P[4]) missing.push("Wikipedia pageviews");
+    if (!(threads && threads.length)) missing.push("Reddit thread");
+    if (missing.length) box.appendChild(el("div", { class: "small" }, `${missing.join(" and ")} links appear after those collectors run.`));
+    return box;
+  }
+
+  function renderPanel() {
+    const panel = document.getElementById("panel"); panel.replaceChildren();
+    const a = state.selected != null ? seasonData(state.season).byPid.get(state.selected) : null;
+    if (!a) { panel.appendChild(el("h2", {}, "Pick a player"));
+      panel.appendChild(el("p", { class: "meta" }, "Search above, click a dot, or click a row in the table below. Then click any of his games to see his lines (over/under), the spread and total, and the posts behind the reaction."));
+      return; }
+    panel.appendChild(el("h2", {}, a.name)); panel.appendChild(el("div", { class: "meta" }, `${a.pos} · ${a.team} · ${state.season} · ${a.games} games`));
+    const stats = el("div", { class: "stats" });
+    for (const [l, v] of [["Avg PPR", fmtPlain(a.ppr)], ["Fantasy surprise", fmt(a.z)], ["Winning impact", fmt(a.impact)],
+                          ["Favorable", pct(a.fav)], ["Unfavorable", pct(a.unf)], ["Lines beaten", pct(a.beatShare)]]) {
+      const s = el("div", { class: "stat" }); s.appendChild(el("div", { class: "l" }, l)); s.appendChild(el("div", { class: "v" }, v)); stats.appendChild(s); }
+    panel.appendChild(stats);
+    panel.appendChild(el("div", { class: "small", style: "margin:0 0 6px" }, "Click a game to open it."));
+    const t = el("table", { class: "games-list" }), head = el("tr");
+    const GCOLS = [["Wk"], ["Opp", "l"], ["Result", "l"], ["PPR"], ["Surp."], ["Impact"], ["Lines"], ["Reaction", "l"]];
+    GCOLS.forEach(([h, c]) => head.appendChild(el("th", c ? { class: c } : {}, h)));
+    const thead = el("thead"); thead.appendChild(head); t.appendChild(thead);
+    const tb = el("tbody");
+    for (const g of a.rows) {
+      const open = g.week === state.openWeek;
+      const tr = el("tr", { tabindex: "0", "aria-expanded": String(open) }); if (open) tr.className = "open";
+      tr.appendChild(el("td", {}, String(g.week))); tr.appendChild(el("td", { class: "l" }, g.opp));
+      const res = el("td", { class: "l" });
+      if (g.wl) { res.appendChild(el("span", { class: "wl" }, g.wl + " ")); res.appendChild(document.createTextNode(`${g.ts}\u2013${g.os}`)); }
+      else res.textContent = "\u2013";
+      tr.appendChild(res);
+      [fmtPlain(g.ppr), fmt(g.z), fmt(g.impact), g.props ? `${g.beat}/${g.nLines}` : "\u2013"]
+        .forEach(v => tr.appendChild(el("td", {}, v)));
+      const td = el("td", { class: "l" }), r = el("span", { class: "react" }), d = el("span", { class: "dot" });
+      d.style.background = labelColor(g.label); r.appendChild(d);
+      r.appendChild(document.createTextNode(SHORT_NAMES[g.label] + (g.snap || g.newsFlag ? " *" : "")));
+      td.appendChild(r); tr.appendChild(td);
+      const toggle = () => { state.openWeek = open ? null : g.week; renderPanel(); draw(); };
+      tr.addEventListener("click", toggle);
+      tr.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      tb.appendChild(tr);
+      const tags = newsTags(g);
+      if (tags.length) {       // highlighted line under the game: injuries, trades, news, clutch moments
+        tr.classList.add("has-sub");
+        const sr = el("tr", { class: "sub" }), sc = el("td", { colspan: String(GCOLS.length) }), fl = el("div", { class: "flags" });
+        for (const [text, cls] of tags) fl.appendChild(el("span", { class: "flag " + cls }, text));
+        sc.appendChild(fl); sr.appendChild(sc); sr.addEventListener("click", toggle); tb.appendChild(sr);
+      }
+      if (open) { const dr = el("tr", { class: "detail" }), dc = el("td", { colspan: String(GCOLS.length) });
+        dc.appendChild(gameDetail(g)); dr.appendChild(dc); tb.appendChild(dr); }
+    }
+    t.appendChild(tb); panel.appendChild(t);
+    const weeks = f => a.rows.filter(f).map(r => r.week).join(", ");
+    const notes = ["Lines = lines beaten / lines posted. Red tags = news that week; blue = clutch moments. Reaction \u2013 = not labeled (too few posts or mixed tone)."];
+    if (a.rows.some(r => r.snap)) notes.push("* Snap-limited: week " + weeks(r => r.snap));
+    if (a.rows.some(r => r.newsFlag)) notes.push("* News week (trade, injury or off-field; left out of Q4): week " + weeks(r => r.newsFlag));
+    for (const n of notes) panel.appendChild(el("p", { class: "hint", style: "margin:6px 0 0" }, n));
+  }
+
+  // ---------- table view (also the scrollable player list)
+  const COLS = [["name", "Player", "l"], ["pos", "Pos", "l"], ["team", "Team", "l"], ["games", "Games"], ["ppr", "Avg PPR"],
+                ["z", "Fantasy surprise"], ["impact", "Winning impact"], ["fav", "Favorable"], ["unf", "Unfavorable"],
+                ["beatShare", "Lines beaten"]];
+  function renderTable() {
+    const table = document.getElementById("table"), thead = table.tHead, tbody = table.tBodies[0];
+    thead.replaceChildren(); tbody.replaceChildren();
+    const head = el("tr");
+    for (const [k, label, cls] of COLS) { const th = el("th", cls ? { class: cls } : {}, label + (state.sortKey === k ? (state.sortDir > 0 ? " ↑" : " ↓") : ""));
+      th.addEventListener("click", () => { state.sortDir = state.sortKey === k ? -state.sortDir : -1; state.sortKey = k; renderTable(); }); head.appendChild(th); }
+    thead.appendChild(head);
+    let rows = visibleAverages();
+    if (state.filter) rows = seasonData(state.season).avgs.filter(a => a.name.toLowerCase().includes(state.filter));
+    rows = [...rows].sort((p, q) => { const a = p[state.sortKey], b = q[state.sortKey];
+      if (typeof a === "string") return state.sortDir * a.localeCompare(b); return state.sortDir * ((a ?? -Infinity) - (b ?? -Infinity)); });
+    document.getElementById("tableCaption").textContent = `${rows.length} player${rows.length === 1 ? "" : "s"} in ${state.season}` + (state.filter ? ` matching "${search.value}"` : "") + ". Click a column to sort, a row to select.";
+    const fmts = { name: v => v, pos: v => v, team: v => v, games: v => String(v), ppr: v => fmtPlain(v), z: v => fmt(v), impact: v => fmt(v), fav: pct, unf: pct, beatShare: pct };
+    for (const a of rows.slice(0, 1000)) { const tr = el("tr", { tabindex: "0" });
+      if (a.pid === state.selected) tr.className = "selected";
+      for (const [k, , cls] of COLS) tr.appendChild(el("td", cls ? { class: cls } : {}, fmts[k](a[k])));
+      tr.addEventListener("click", () => select(a.pid, true));
+      tr.addEventListener("keydown", e => { if (e.key === "Enter") select(a.pid, true); });
+      tbody.appendChild(tr); }
+  }
+
+  function refresh(refit) {
+    const names = document.getElementById("names"); names.replaceChildren();
+    seasonData(state.season).avgs.map(a => a.name).sort().forEach(n => names.appendChild(el("option", { value: n })));
+    if (state.selected != null && !seasonData(state.season).byPid.has(state.selected)) state.selected = null;
+    if (refit) state.domain = null;
+    draw(); renderPanel(); renderTable();
+  }
+  window.addEventListener("resize", resize);
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+  refresh(true); resize();
+})();
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    path = build(site="--site" in sys.argv, keep_text="--keep-text" in sys.argv)
+    if "--no-open" not in sys.argv:
+        webbrowser.open(path.resolve().as_uri())
