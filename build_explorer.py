@@ -175,14 +175,13 @@ def build(site=False, keep_text=False):
         rows = []
         for t in g.itertuples():
             label = -1 if pd.isna(t.label) else int(t.label)
-            pos_share = (t.net_tone + t.critical_share) if pd.notna(t.net_tone) else None
             rows.append([pid_index[t.player_id], int(t.week), t.team, t.opponent_team,
                          r(t.fantasy_points_ppr, 1), r(t.expected_ppr, 1), r(t.surprise_z),
                          r(t.impact_z), label, int(getattr(t, "news_flag", 0) or 0),
                          int(getattr(t, "snap_limited", 0) or 0),
                          props.get((t.player_id, t.game_id), 0),
                          [r(t.team_spread, 1), r(t.team_margin, 0), r(t.total_line, 1), r(t.total_points, 0)],
-                         [r(t.n_tone_items, 0), r(t.critical_share), r(pos_share), r(t.spike)],
+                         [r(t.n_tone_items, 0), r(t.n_critical, 0), r(t.n_positive, 0), r(t.spike)],
                          evidence.get((t.player_id, t.game_id), 0),
                          gid_index[t.game_id], _news(t), key_plays.get((t.player_id, t.game_id), 0),
                          ([int(getattr(t, "gw_td", 0) or 0), int(getattr(t, "gw_drive", 0) or 0),
@@ -195,7 +194,7 @@ def build(site=False, keep_text=False):
     payload = {"players": player_list, "games": games, "gameMeta": game_list, "synthetic": bool(synthetic),
                "markets": [[k, v[0], k in prop_lines.LOWER_IS_BETTER] for k, v in prop_lines.MARKETS.items()],
                "sources": sources, "spikeThreshold": config.SPIKE_THRESHOLD,
-               "minToneItems": config.MIN_TONE_ITEMS,
+               "minToned": config.MIN_TONED_ITEMS, "toneMargin": config.TONE_MARGIN,
                "sportsbookLines": bool((long["line_source"] == "sportsbook").any()), "site": bool(site)}
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     html = TEMPLATE.replace("__DATA__", data)
@@ -1004,14 +1003,16 @@ tr.selected { background: var(--grid); font-weight: 600; }
 
     // 3. why the reaction label came out the way it did
     const [items, crit, pos, spike] = g.tone || [];
+    const toned = (crit || 0) + (pos || 0), m = DATA.toneMargin;
     const thr = Math.exp(DATA.spikeThreshold), mult = spike == null ? null : Math.exp(spike);
     sec(box, `Reaction: ${LABEL_NAMES[g.label]}`);
     const facts = [];
-    if (mult != null) facts.push(`Attention was ${mult.toFixed(1)}× his normal (a reaction needs ${thr.toFixed(1)}×).`);
-    if (items) facts.push(`${items} posts and Shorts with tone words: ${pct(crit)} critical, ${pct(pos)} positive.`);
+    if (mult != null) facts.push(`Attention was ${mult.toFixed(1)}× his previous games (a reaction needs ${thr.toFixed(1)}×).`);
+    if (items) facts.push(`${items} posts and Shorts named him: ${crit || 0} used critical words, ${pos || 0} positive.`);
     if (g.label === -1) facts.push(mult == null ? "No attention data for this game." : mult < thr ? "" :
-      items < DATA.minToneItems ? `Too few posts (under ${DATA.minToneItems}) to judge the tone.` : "Tone was mixed (net between −0.2 and +0.2), so no label.");
-    if (g.label === 1 || g.label === 2) facts.push(`Net tone ${fmt(pos - crit)} → ${LABEL_NAMES[g.label].toLowerCase()}.`);
+      toned < DATA.minToned ? `Too few posts with tone words (under ${DATA.minToned}) to judge the tone.`
+                            : `Tone was mixed (net between −${m} and +${m}), so no label.`);
+    if (g.label === 1 || g.label === 2) facts.push(`Net tone ${fmt((pos - crit) / toned)} (positive minus critical, out of the ${toned} with tone words) → ${LABEL_NAMES[g.label].toLowerCase()}.`);
     for (const f of facts.filter(Boolean)) box.appendChild(el("div", { style: "font-size:12px;margin:2px 0" }, f));
     if (g.ev) {
       sec(box, "Posts and videos behind it");

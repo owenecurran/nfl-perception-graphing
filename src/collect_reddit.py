@@ -13,7 +13,9 @@ Outputs:
                                            subreddit, thread_id, comment_id, created_utc, score,
                                            text (first 300 characters), critical, positive,
                                            offfield, url. Usernames are not kept.
-  data/perception/reddit_threads.parquet   game_id, subreddit, thread_id, thread_title
+  data/perception/reddit_threads.parquet   game_id, subreddit, thread_id, thread_title,
+                                           n_comments (downloaded; labels.py treats a thread
+                                           with almost none as missing)
   data/perception/reddit_raw/<thread>.parquet  every downloaded comment (id, body, score,
                                            created_utc, link_id, parent_id), so the counts can be
                                            redone offline: python collect_data.py reddit-recount
@@ -35,6 +37,11 @@ API = "https://arctic-shift.photon-reddit.com/api"
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "CSCI4521-final-project (student research)"
 POSTGAME = re.compile(r"post[\s-]?game", re.IGNORECASE)
+# Team subs that name their post-game thread differently
+POSTGAME_BY_SUB = {
+    "minnesotavikings": re.compile(r"post[\s-]?game|recap thread", re.IGNORECASE),  # "Week 5 Recap Thread: ..."
+}
+THREAD_COLS = ["game_id", "subreddit", "thread_id", "thread_title", "n_comments"]
 
 # nflverse team abbreviation -> team subreddit (check these before a full run)
 TEAM_SUBS = {
@@ -118,16 +125,17 @@ def find_postgame_threads(subreddit, kickoff):
     while keyword search there often times out on the server."""
     window = {"subreddit": subreddit, "after": int(kickoff.timestamp()),
               "before": int((kickoff + pd.Timedelta(days=2)).timestamp()), "fields": POST_FIELDS}
+    pattern = POSTGAME_BY_SUB.get(subreddit, POSTGAME)
     posts = []
     if subreddit.lower() == "nfl":
         try:
             posts = _get("posts/search", {**window, "title": "post game thread", "limit": 100}, retries=2)
         except RuntimeError:
             posts = []
-    if not any(POSTGAME.search(p.get("title", "")) for p in posts):
+    if not any(pattern.search(p.get("title", "")) for p in posts):
         posts = _paginate("posts/search", window, max_rows=3000)
     unique = {p["id"]: p for p in posts}
-    return [p for p in unique.values() if POSTGAME.search(p.get("title", ""))]
+    return [p for p in unique.values() if pattern.search(p.get("title", ""))]
 
 
 def thread_comments(link_id, offline=False):
@@ -188,41 +196,53 @@ def kickoff_utc(game):
     return local.tz_localize("America/New_York").tz_convert("UTC")
 
 
-def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False):
+def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
+            others_by_game=None, research_teams=None):
     """schedules: nflverse schedules. rosters_by_game: {game_id: DataFrame(player_id,
     player_display_name, team)} for the players who appeared in that game.
+    others_by_game: same shape, for players on either team's weekly roster who recorded no stat
+    (inactive, injured reserve). They are never counted; their names only keep a shared last
+    name from being matched alone (see build_matcher).
     Safe to re-run: games already in the output file are skipped.
     recount=True: no internet. Redo the counts for every game whose threads and comments are
-    saved (reddit_threads.parquet + reddit_raw/), after editing the matcher or tone words."""
+    saved (reddit_threads.parquet + reddit_raw/), after editing the matcher or tone words.
+    research_teams (e.g. ["MIN"]): search those teams' subreddits again for their saved games,
+    after changing how their post-game threads are recognized, and redo those games' counts.
+    The other subreddits' threads come from reddit_threads.parquet and reddit_raw/."""
+    others_by_game = others_by_game or {}
     out_path = config.PERCEPTION_DIR / "reddit_mentions.parquet"
     text_path = config.PERCEPTION_DIR / "reddit_comments.parquet"
     threads_path = config.PERCEPTION_DIR / "reddit_threads.parquet"
     done = pd.read_parquet(out_path) if out_path.exists() else pd.DataFrame(columns=["game_id"])
     done_text = pd.read_parquet(text_path) if text_path.exists() else pd.DataFrame(columns=["game_id"])
     saved_threads = (pd.read_parquet(threads_path) if threads_path.exists()
-                     else pd.DataFrame(columns=["game_id", "subreddit", "thread_id", "thread_title"]))
+                     else pd.DataFrame(columns=THREAD_COLS)).reindex(columns=THREAD_COLS)
     games = schedules if seasons is None else schedules[schedules["season"].isin(seasons)]
     games = games[games["home_score"].notna()]
+    research_subs = {TEAM_SUBS[t] for t in research_teams or [] if t in TEAM_SUBS}
     if recount:
         games = games[games["game_id"].isin(set(saved_threads["game_id"]))]
-        by_game_sub = {k: [{"id": r.thread_id, "title": r.thread_title} for r in d.itertuples()]
-                       for k, d in saved_threads.groupby(["game_id", "subreddit"])}
+    elif research_subs:
+        games = games[(games["home_team"].isin(research_teams) | games["away_team"].isin(research_teams))
+                      & games["game_id"].isin(set(done["game_id"]))]
     else:
         games = games[~games["game_id"].isin(set(done["game_id"]))]
+    by_game_sub = {k: [{"id": r.thread_id, "title": r.thread_title} for r in d.itertuples()]
+                   for k, d in saved_threads.groupby(["game_id", "subreddit"])}
     if limit:
         games = games.head(limit)                   # quick test on a few games
-    redo = set(games["game_id"]) if recount else set()
     rows, texts, found = [], [], []
+    replaced = set()                                # games redone this run: their old rows go
 
     def save():
-        pd.concat([done[~done["game_id"].isin(redo)], pd.DataFrame(rows)],
+        pd.concat([done[~done["game_id"].isin(replaced)], pd.DataFrame(rows)],
                   ignore_index=True).to_parquet(out_path, index=False)
-        pd.concat([done_text[~done_text["game_id"].isin(redo)], pd.DataFrame(texts)],
+        pd.concat([done_text[~done_text["game_id"].isin(replaced)], pd.DataFrame(texts)],
                   ignore_index=True).to_parquet(text_path, index=False)
-        if not recount:
-            pd.concat([saved_threads, pd.DataFrame(found, columns=saved_threads.columns)], ignore_index=True) \
-              .drop_duplicates(["game_id", "subreddit", "thread_id"], keep="last") \
-              .to_parquet(threads_path, index=False)
+        pd.concat([saved_threads[~saved_threads["game_id"].isin(replaced)],
+                   pd.DataFrame(found, columns=THREAD_COLS)], ignore_index=True) \
+          .drop_duplicates(["game_id", "subreddit", "thread_id"], keep="last") \
+          .to_parquet(threads_path, index=False)
 
     def do_game(game, roster):
         """Rows for one game. ok=False if a thread search or download failed: then nothing is
@@ -231,12 +251,16 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False)
         kickoff = kickoff_utc(game)
         coaches = [str(game.get(k) or "").split()[-1] for k in ("home_coach", "away_coach")
                    if str(game.get(k) or "").strip()]        # "Ben Johnson" is not Roschon Johnson
-        subs = {"nfl": build_matcher(roster, exclude_last=coaches)}   # last names unique across both teams
+        others = others_by_game.get(game["game_id"])
+        subs = {"nfl": build_matcher(roster, exclude_last=coaches, others=others)}  # unique across both teams
         for team in (game["home_team"], game["away_team"]):
             if team in TEAM_SUBS:                           # inside a team sub, use that roster
-                subs[TEAM_SUBS[team]] = build_matcher(roster[roster["team"] == team], exclude_last=coaches)
+                subs[TEAM_SUBS[team]] = build_matcher(
+                    roster[roster["team"] == team], exclude_last=coaches,
+                    others=None if others is None else others[others["team"] == team])
         for sub, matcher in subs.items():
-            if recount:
+            online = not recount and (not research_subs or sub in research_subs)
+            if not online:
                 threads = by_game_sub.get((game["game_id"], sub), [])
             else:
                 try:
@@ -252,13 +276,13 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False)
                                if all(any(n and n in t["title"] for n in opts) for opts in names)]
             for t in threads:
                 try:
-                    comments = thread_comments(t["id"], offline=recount)
+                    comments = thread_comments(t["id"], offline=not online)
                 except RuntimeError as err:
                     print(f"    skipped thread {t['id']} ({err})")
                     ok = False
                     continue
                 g_found.append({"game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"],
-                                "thread_title": t.get("title", "")})
+                                "thread_title": t.get("title", ""), "n_comments": len(comments)})
                 counts, items = count_mentions(comments, matcher)
                 g_rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
                             "thread_id": t["id"], "thread_title": t.get("title", ""),
@@ -266,41 +290,40 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False)
                            for pid, c in counts.items()]
                 g_texts += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
                             for it in items]
-        return g_rows, g_texts, g_found, ok or recount
+        return g_rows, g_texts, g_found, ok
+
+    def keep(game, result):
+        g_rows, g_texts, g_found, ok = result
+        if ok:
+            rows.extend(g_rows)
+            texts.extend(g_texts)
+            found.extend(g_found)
+            replaced.add(game["game_id"])
+        return ok
 
     failed = []
     for n, game in enumerate(games.to_dict("records"), 1):
         roster = rosters_by_game.get(game["game_id"])
         if roster is None or roster.empty:
             continue
-        g_rows, g_texts, g_found, ok = do_game(game, roster)
-        if ok:
-            rows += g_rows
-            texts += g_texts
-            found += g_found
-        else:
+        if not keep(game, do_game(game, roster)):
             failed.append((game, roster))
-            print(f"    {game['game_id']}: not saved yet, will retry it at the end")
+            print(f"    {game['game_id']}: " + ("a saved comment file is missing; kept its old counts" if recount
+                                                else "not saved yet, will retry it at the end"))
         if n % (200 if recount else 20) == 0:               # checkpoint
             save()
             print(f"  reddit: {n}/{len(games)} games{' recounted' if recount else ''}")
-    if failed:                                              # one more try, after a pause
+    if failed and not recount:                              # one more try, after a pause
         print(f"  reddit: retrying {len(failed)} game(s) that had a failed request")
         time.sleep(60)
-        still = []
-        for game, roster in failed:
-            g_rows, g_texts, g_found, ok = do_game(game, roster)
-            if ok:
-                rows += g_rows
-                texts += g_texts
-                found += g_found
-            else:
-                still.append((game, roster))
-        failed = still
+        failed = [(game, roster) for game, roster in failed if not keep(game, do_game(game, roster))]
     save()
-    print(f"  reddit: done, {len(games)} games {'recounted from saved comments' if recount else 'this run'}")
+    what = ("recounted from saved comments" if recount else
+            f"re-searched in r/{', r/'.join(sorted(research_subs))}" if research_subs else "this run")
+    print(f"  reddit: done, {len(replaced)} of {len(games)} games {what}")
     if failed:
-        print(f"  reddit: {len(failed)} game(s) still incomplete and not saved: "
+        status = "old counts kept" if recount or research_subs else "not saved"
+        print(f"  reddit: {len(failed)} game(s) still incomplete ({status}): "
               f"{', '.join(g['game_id'] for g, _ in failed)}. Run the same command again later to retry "
               "them (saved comments are reused, so it's quick).")
     return pd.read_parquet(out_path)

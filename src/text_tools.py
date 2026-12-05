@@ -6,24 +6,29 @@ Check them against ~300 hand-labeled titles/comments and edit as needed.
 import re
 from collections import Counter
 
+import pandas as pd
+
 CRITICAL_WORDS = [
     "fraud", "washed", "exposed", "overrated", "bust", "trash", "garbage", "terrible", "awful",
-    "choke", "choked", "benched", "bench him", "cut him", "liability", "mid", "fumble", "fumbled",
-    "pick six", "pick-six", "dropped", "worst", "embarrassing", "disaster", "cooked",
-    "fell off", "falling off", "disappointing", "disappointment", "can't catch",
+    "choke", "choked", "benched", "bench him", "cut him", "liability", "worst", "embarrassing",
+    "disaster", "cooked", "fell off", "falling off", "disappointing", "disappointment", "can't catch",
 ]
 POSITIVE_WORDS = [
     "elite", "goat", "mvp", "underrated", "insane", "unreal", "beast", "dominant", "dominated",
     "clutch", "legend", "incredible", "amazing", "superstar", "stud", "baller", "cooking",
-    "that's him", "league winner", "breakout", "masterclass", "special",
+    "that's him", "league winner", "breakout", "masterclass",
 ]
-# Words like "best", "great", "mid" or "done" are common but ambiguous; add them only if the
-# hand-labeled check shows they help.
 OFFFIELD_WORDS = [
     "arrest", "arrested", "suspension", "suspended", "lawsuit", "contract", "extension", "holdout",
     "trade request", "traded", "girlfriend", "wife", "wedding", "engaged", "dating", "commercial",
-    "podcast", "interview", "music video", "met gala", "taylor swift", "charged", "court", "police",
+    "podcast", "music video", "met gala", "taylor swift", "charged", "court", "police",
 ]
+# Removed Dec 4 after checking the Reddit comments:
+#   "special"   mostly "special teams"           "mid"        mostly "midfield", "mid-season"
+#   "interview" mostly the post-game interview   "fumble(d)", "dropped", "pick six": they describe
+#   a play, not a reaction, so they leaked turnover stats into the label.
+# Words like "best", "great" or "done" are common but ambiguous; add them only if the
+# hand-labeled check shows they help.
 
 
 def _compile(words):
@@ -111,7 +116,7 @@ def _compile_names(keys, flags=0):
     return re.compile(r"(?<!\w)(" + "|".join(escaped) + r")(?!\w)", flags)
 
 
-def build_matcher(players, allow_last_name=True, exclude_last=()):
+def build_matcher(players, allow_last_name=True, exclude_last=(), others=None):
     """Build a regex matcher for a set of players.
 
     players: DataFrame with columns player_id, player_display_name (one game's two rosters,
@@ -119,9 +124,16 @@ def build_matcher(players, allow_last_name=True, exclude_last=()):
     unique within `players`, which is why per-game or per-team rosters work best.
     exclude_last: last names never matched alone (e.g. the two head coaches: "Ben Johnson"
     is not Roschon Johnson). A name or nickname that fits two players is dropped.
+    others: same columns, people who are around the game but not counted (teammates who were
+    inactive or on injured reserve). Their names take part in the uniqueness checks, and text
+    about them matches nobody: "Rodgers" in 2021_09_GB_KC meant Aaron (out with COVID), not Amari.
     Returns a function text -> set of player_ids mentioned.
     """
     players = players.drop_duplicates("player_id")
+    tracked = set(players["player_id"])
+    if others is not None and len(others):
+        others = others[~others["player_id"].isin(tracked)]
+        players = pd.concat([players, others[["player_id", "player_display_name"]]]).drop_duplicates("player_id")
     names = dict(zip(players["player_id"], players["player_display_name"].astype(str)))
     lasts = {pid: _base_name(n).split()[-1].lower() for pid, n in names.items() if _base_name(n)}
     last_counts = Counter(lasts.values())
@@ -143,6 +155,8 @@ def build_matcher(players, allow_last_name=True, exclude_last=()):
                 keys.setdefault(last, set()).add(pid)
     keys = {k: ids.pop() for k, ids in keys.items() if len(ids) == 1}
     word_keys = {k: ids.pop() for k, ids in word_keys.items() if len(ids) == 1}
+    keys = {k: pid for k, pid in keys.items() if pid in tracked}            # `others` match nobody
+    word_keys = {k: pid for k, pid in word_keys.items() if pid in tracked}
     if not keys and not word_keys:
         return lambda text: set()
     regex = _compile_names(keys, re.IGNORECASE) if keys else None

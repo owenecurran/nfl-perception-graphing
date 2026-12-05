@@ -27,14 +27,15 @@ SURPRISE_Z = 1.5             # |z| at or above this = "unexpected"
 AS_EXPECTED_Z = 0.5          # |z| below this = comparison group
 
 # ---------------------------------------------------------------- perception label
-SPIKE_THRESHOLD = log(1.5)   # combined spike below ~1.5x normal = "no notable reaction"
+SPIKE_THRESHOLD = log(1.5)   # combined spike below ~1.5x his previous games = "no notable reaction"
 TONE_MARGIN = 0.2            # net tone above +0.2 favorable, below -0.2 unfavorable
-MIN_TONE_ITEMS = 5           # titles + comments needed to judge tone
+MIN_TONED_ITEMS = 3          # comments + titles using tone words needed to judge tone
+MIN_TONE_ITEMS = 5           # comments + titles naming him needed for the off-field share flag
 MIXED_POLICY = "drop"        # spike with tone between -0.2 and +0.2: "drop" or "none"
 WIKI_WINDOW_DAYS = 3         # days from game day counted for the Wikipedia spike
-WIKI_BASELINE_DAYS = 14      # days before kickoff used for the baseline median
+WIKI_BASELINE_DAYS = 14      # days before kickoff: median = his usual views (a model feature)
 YT_WINDOW_DAYS = 7           # days from game day counted for YouTube Shorts
-BASELINE_GAMES = 4           # previous games/weeks used for Reddit and YouTube baselines
+BASELINE_GAMES = 4           # previous games: baseline for the Wikipedia, Reddit and YouTube spikes
 LABELS = {0: "none", 1: "favorable", 2: "unfavorable"}
 
 # ---------------------------------------------------------------- news flags (Q4, Q5)
@@ -57,3 +58,7 @@ BOOTSTRAP_REPS = 1000
 # ---------------------------------------------------------------- collectors
 CONTACT_EMAIL = "curra188@umn.edu"   # put your email here: Wikimedia asks API users for a contact
 REDDIT_MAX_COMMENTS = 2000             # per post-game thread (oldest first); None = every comment
+# A post-game thread with fewer comments counts as missing, not as a quiet game. Real threads have
+# 25+ (the smallest r/nfl one has 35); missing ones are a bot thread posted hours early (0-1) or a
+# few clip posts (0-11). Checked Dec 4 on all 2021-26 games.
+REDDIT_MIN_THREAD_COMMENTS = 20

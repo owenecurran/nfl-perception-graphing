@@ -37,11 +37,20 @@ UNITS_USED = {"search": 0, "other": 0}     # rough count for this run (see the Q
 
 def _get(endpoint, **params):
     params["key"] = os.environ["YOUTUBE_API_KEY"]
-    for _ in range(3):
-        r = requests.get(f"{API}/{endpoint}", params=params, timeout=30)
+    r = None
+    for attempt in range(6):
+        try:
+            r = requests.get(f"{API}/{endpoint}", params=params, timeout=30)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            # Network blip (Wi-Fi drop, handshake timeout): wait 10, 20, 40, 80, 120 s and retry.
+            if attempt == 5:
+                raise
+            print(f"    network problem ({type(e).__name__}), retrying in {min(10 * 2 ** attempt, 120)} s ...")
+            time.sleep(min(10 * 2 ** attempt, 120))
+            continue
         UNITS_USED["search" if endpoint == "search" else "other"] += 1
-        if r.status_code in (500, 503):
-            time.sleep(5)
+        if r.status_code in (500, 502, 503, 504):
+            time.sleep(min(10 * 2 ** attempt, 120))
             continue
         if r.status_code == 403 and "quota" in r.text.lower():
             # Free quota, no billing: going over just blocks requests until the daily reset.
@@ -129,14 +138,39 @@ def crawl_channel(channel_id):
 
 
 def crawl_channels(channel_ids):
-    """Crawl every kept channel; caches raw videos so a re-run skips finished channels."""
+    """Crawl every kept channel; caches raw videos so a re-run skips finished channels.
+    A channel that keeps failing on network errors is skipped, retried once at the end,
+    and filled in by any later re-run."""
     raw_path = config.PERCEPTION_DIR / "youtube_raw_videos.parquet"
+    done_path = config.PERCEPTION_DIR / "youtube_crawled_channels.txt"   # includes channels with 0 shorts
     raw = pd.read_parquet(raw_path) if raw_path.exists() else pd.DataFrame(columns=["channel_id"])
-    for n, ch in enumerate([c for c in channel_ids if c not in set(raw["channel_id"])], 1):
-        raw = pd.concat([raw, crawl_channel(ch)], ignore_index=True)
-        raw.to_parquet(raw_path, index=False)
-        print(f"  youtube: crawled {n} channels, {len(raw)} shorts so far "
-              f"(~{UNITS_USED['other']:,} of 10,000 daily units used this run)")
+    done = set(raw["channel_id"]) | (set(done_path.read_text().split()) if done_path.exists() else set())
+    todo = [c for c in channel_ids if c not in done]
+    failed, n = [], 0
+    for rnd in (1, 2):
+        for ch in todo:
+            try:
+                videos = crawl_channel(ch)
+            except requests.RequestException as e:
+                failed.append(ch)
+                print(f"    skipped channel {ch} ({type(e).__name__}); "
+                      + ("will retry it at the end" if rnd == 1 else "run the same command again later"))
+                continue
+            raw = pd.concat([raw, videos], ignore_index=True)
+            raw.to_parquet(raw_path, index=False)
+            with open(done_path, "a") as f:
+                f.write(ch + "\n")
+            n += 1
+            print(f"  youtube: crawled {n} channels, {len(raw)} shorts so far "
+                  f"(~{UNITS_USED['other']:,} of 10,000 daily units used this run)")
+        if not failed or rnd == 2:
+            break
+        todo, failed = failed, []
+        print(f"  retrying {len(todo)} skipped channel(s) in 60 s ...")
+        time.sleep(60)
+    if failed:
+        print(f"  {len(failed)} channel(s) still not crawled: {', '.join(failed)}. "
+              "Run the same command again later; finished channels are skipped.")
     return raw
 
 
