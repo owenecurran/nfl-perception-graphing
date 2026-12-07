@@ -1,10 +1,13 @@
-"""Keyword tone scoring and player-name matching for Reddit comments and YouTube titles.
+"""Player-name matching and keyword flags for Reddit comments and YouTube titles.
 
+Since Dec 5 the critical/positive tone of the label comes from src/football_tone.py (VADER plus
+football rules, scored per player). Here, OFFFIELD_WORDS still drive the off-field flag;
+CRITICAL_WORDS / POSITIVE_WORDS are the first keyword method, kept for comparison in the report.
 The word lists are hand-built (no pre-trained models, per the course rules).
-Check them against ~300 hand-labeled titles/comments and edit as needed.
 """
 import re
 from collections import Counter
+from difflib import SequenceMatcher
 
 import pandas as pd
 
@@ -42,7 +45,8 @@ _OFF = _compile(OFFFIELD_WORDS)
 
 
 def tone(text):
-    """Return (critical, positive, offfield) booleans for one comment or title."""
+    """Return (critical, positive, offfield) keyword booleans for one comment or title.
+    The collectors use only offfield from here; tone comes from football_tone.tone_for."""
     text = text or ""
     return bool(_CRIT.search(text)), bool(_POS.search(text)), bool(_OFF.search(text))
 
@@ -92,6 +96,52 @@ SHORT_LAST_OK = {"nix"}             # 3-letter last names are skipped ("Fox", "L
 # Capitalized phrases that contain a player's last name but aren't about him
 _IGNORE = re.compile(r"hall of fame|ford field|taylor swift", re.IGNORECASE)
 
+# Someone else's first name before his last name: "Zach Wilson" in a 2024 Jets thread is not
+# Garrett Wilson, "Jerry Jones" is not Mac Jones, "Kylie Kelce" is not Travis Kelce. A last name
+# alone is skipped when one Capitalized word comes right before it in mid-sentence, unless that
+# word is his own first name (a short form: same first 3 letters or SHORT_FIRST; a misspelling:
+# "Jackson" for Jaxson), another name, a team, a swear word or a nickname word. Runs of 3+
+# Capitalized words are kept: lists without commas ("Mahomes Burrow Herbert Allen"), middle
+# names, "Old Man Rodgers". Found from the hand-label check's "not him" rows (Dec 7).
+_PREV_WORD = re.compile(r"(?<![A-Za-z'\-])([A-Z][a-z][A-Za-z'\-]*)[ \t]+$")
+_CAP_BEFORE = re.compile(r"(?<![A-Za-z'\-])[A-Z][A-Za-z'\-.]*[ \t]+$")
+SHORT_FIRST = {"mike": "michael", "bob": "robert", "bill": "william", "jim": "james", "tony": "anthony",
+               "drew": "andrew", "jack": "john", "ted": "edward", "chuck": "charles", "dick": "richard",
+               "rick": "richard", "zack": "zachary", "zach": "zachary", "kenny": "kenneth", "ken": "kenneth"}
+_NOT_A_FIRST_NAME = {
+    "fucking", "fuckin", "motherfucking", "fuck", "freaking", "frickin", "goddamn", "damn", "big", "lil",
+    "young", "old", "prime", "rookie", "vintage", "peak", "playoff", "hollywood", "saint", "king", "mr", "mister",
+    "sir", "lord", "uncle", "papa", "daddy", "baby", "god", "jesus", "christ", "peoples", "money",
+    "trade", "cut", "bench", "start", "sit", "draft", "sign", "fire", "free", "pay", "extend", "go",
+    "cardinals", "falcons", "ravens", "bills", "panthers", "bears", "bengals", "browns", "cowboys", "broncos",
+    "lions", "packers", "texans", "colts", "jaguars", "jags", "chiefs", "raiders", "chargers", "rams",
+    "dolphins", "vikings", "patriots", "pats", "saints", "giants", "jets", "eagles", "steelers", "niners",
+    "seahawks", "buccaneers", "bucs", "titans", "commanders",
+}
+
+
+def _first_forms(first_names):
+    """His first name(s) as lower-case words, with short forms: {"matthew", "mike", ...}."""
+    out = {w.lower().replace(".", "") for w in first_names}
+    out |= {short for short, full in SHORT_FIRST.items() if full in out}
+    return out
+
+
+def _someone_else(text, start, firsts, names):
+    """True if the last name at text[start:] follows another person's first name ("Zach Wilson")."""
+    m = _PREV_WORD.search(text, max(0, start - 40), start)
+    if not m:
+        return False
+    before = text[:m.start(1)].rstrip(" \t")
+    if not before or before[-1] in ".!?;:\n>*-•(\"“”[|/":     # the word starts a sentence, line or quote
+        return False
+    if _CAP_BEFORE.search(text, max(0, m.start(1) - 40), m.start(1)):   # 3+ Capitalized words in a row
+        return False
+    w = m.group(1).lower().replace("'", "")
+    if w in _NOT_A_FIRST_NAME or w in names or w in firsts:
+        return False
+    return not any(w[:3] == f[:3] or SequenceMatcher(None, w, f).ratio() >= 0.7 for f in firsts if len(f) >= 3)
+
 
 def _base_name(name):
     return _SUFFIX.sub("", str(name).strip())
@@ -127,7 +177,9 @@ def build_matcher(players, allow_last_name=True, exclude_last=(), others=None):
     others: same columns, people who are around the game but not counted (teammates who were
     inactive or on injured reserve). Their names take part in the uniqueness checks, and text
     about them matches nobody: "Rodgers" in 2021_09_GB_KC meant Aaron (out with COVID), not Amari.
-    Returns a function text -> set of player_ids mentioned.
+    Returns a function text -> set of player_ids mentioned. Its .find(text) gives
+    (cleaned text, [(start, end, player_id)]) with the position of each name in the cleaned
+    text, which src/football_tone.py needs to cut a comment into each player's part.
     """
     players = players.drop_duplicates("player_id")
     tracked = set(players["player_id"])
@@ -157,16 +209,21 @@ def build_matcher(players, allow_last_name=True, exclude_last=(), others=None):
     word_keys = {k: ids.pop() for k, ids in word_keys.items() if len(ids) == 1}
     keys = {k: pid for k, pid in keys.items() if pid in tracked}            # `others` match nobody
     word_keys = {k: pid for k, pid in word_keys.items() if pid in tracked}
-    if not keys and not word_keys:
-        return lambda text: set()
     regex = _compile_names(keys, re.IGNORECASE) if keys else None
     word_regex = _compile_names(word_keys) if word_keys else None
+    firsts = {pid: _first_forms(_base_name(names[pid]).split()[:-1]) for pid in tracked}
+    name_words = set(lasts.values()) | {k.replace("'", "") for k in keys if " " not in k}
+
+    def find(text):
+        text = _IGNORE.sub(" ", str(text or "").replace("’", "'").replace("‘", "'"))
+        spans = [(m.start(1), m.end(1), keys.get(m.group(1).lower())) for m in regex.finditer(text)] if regex else []
+        if word_regex:
+            spans += [(m.start(1), m.end(1), word_keys.get(m.group(1))) for m in word_regex.finditer(text)]
+        return text, [(s, e, p) for s, e, p in spans if p is not None
+                      and not (text[s:e].lower() == lasts.get(p) and _someone_else(text, s, firsts[p], name_words))]
 
     def match(text):
-        text = _IGNORE.sub(" ", str(text or "").replace("’", "'").replace("‘", "'"))
-        found = {keys.get(m.lower()) for m in regex.findall(text)} if regex else set()
-        if word_regex:
-            found |= {word_keys.get(m) for m in word_regex.findall(text)}
-        return found - {None}
+        return {pid for _, _, pid in find(text)[1]}
 
+    match.find = find
     return match

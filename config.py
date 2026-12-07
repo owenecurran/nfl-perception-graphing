@@ -29,7 +29,9 @@ AS_EXPECTED_Z = 0.5          # |z| below this = comparison group
 # ---------------------------------------------------------------- perception label
 SPIKE_THRESHOLD = log(1.5)   # combined spike below ~1.5x his previous games = "no notable reaction"
 TONE_MARGIN = 0.2            # net tone above +0.2 favorable, below -0.2 unfavorable
-MIN_TONED_ITEMS = 3          # comments + titles using tone words needed to judge tone
+COMMENT_TONE_CUT = 0.3       # one comment/title counts as positive at >= +0.3, critical at <= -0.3
+                             # (VADER + football rules, src/football_tone.py)
+MIN_TONED_ITEMS = 3          # comments + titles with a clear tone needed to judge tone
 MIN_TONE_ITEMS = 5           # comments + titles naming him needed for the off-field share flag
 MIXED_POLICY = "drop"        # spike with tone between -0.2 and +0.2: "drop" or "none"
 WIKI_WINDOW_DAYS = 3         # days from game day counted for the Wikipedia spike

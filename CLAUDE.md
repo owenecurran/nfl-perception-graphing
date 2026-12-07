@@ -35,8 +35,9 @@ python run_pipeline.py                       # real run (needs data/perception f
 python make_charts.py                        # 9 figures -> outputs/<run>/figures (# %% cells for VS Code)
 python build_explorer.py --site              # interactive page -> outputs/<run>/player_explorer.html + docs/index.html
 python collect_data.py wikipedia|reddit|youtube-discover|youtube-crawl [--seasons ...] [--limit N]
-python collect_data.py reddit-recount|youtube-match   # offline: redo counts/tags after editing src/text_tools.py
+python collect_data.py reddit-recount|youtube-match   # offline: redo counts/tags after editing src/text_tools.py or src/football_tone.py
 python collect_data.py reddit --research-teams MIN    # re-search one team's sub (after editing POSTGAME_BY_SUB)
+python tone_check.py make|label|score                 # hand-label check of comment tone (label = page in the browser)
 ```
 `make_charts.py` and `build_explorer.py` use the real outputs when `labeled.parquet` and
 `metrics_test.csv` exist, and fall back to synthetic otherwise.
@@ -64,13 +65,19 @@ python collect_data.py reddit --research-teams MIN    # re-search one team's sub
 - **`src/labels.py`** — spikes, tone, labels, off-field flags (rules in "Label definition" below).
   - `build_evidence` saves the posts/videos behind each label.
   - `synthetic_perception` and `synthetic_evidence` are FAKE data for testing only.
-- **`src/text_tools.py`** — tone keyword lists and `build_matcher` (player names in text), shared
-  by the Reddit and YouTube collectors.
+- **`src/text_tools.py`** — `build_matcher` (player names in text; `.find` gives each name's
+  position), the off-field word list, and the old critical/positive keyword lists (kept only for
+  comparison). Shared by the Reddit and YouTube collectors.
+- **`src/football_tone.py`** — the tone of one comment or title toward one player (rules in
+  "Label definition" below). Needs `pip install vaderSentiment`.
 - **`src/models.py`, `src/train.py`, `src/evaluate.py`** — MLP and logistic regression, random
   search, refit, macro-F1, player-clustered bootstrap.
 - **`src/analysis.py`** — Q1 lines vs. reaction, Q3, Q4, Q5.
 - **`collect_data.py`** — runs the collectors and the two offline steps; checks the YouTube key format.
-- **`src/collect_*.py`** — collectors; see "Data collection" below.
+- **`src/collect_*.py`** — collectors; see "Data collection" below. In `collect_reddit.py`,
+  `game_matchers` (one game's name matchers) and `comment_tones` (each comment-player pair) are
+  shared with `tone_check.py`, so the check samples exactly what the pipeline counts.
+- **`tone_check.py`** — the hand-label sheet (`make`) and its accuracy report (`score`); see Next step 2.
 - **`make_charts.py`** — matplotlib figures in the house style: blue #257de0, orange #f47230,
   favorable blue / unfavorable red #ec4647, hairline grid, rounded bar ends, no dual axes.
 - **`build_explorer.py`** — builds one self-contained HTML page from the `TEMPLATE` string inside
@@ -92,12 +99,12 @@ python collect_data.py reddit --research-teams MIN    # re-search one team's sub
   - spread and total
   - his lines with over/under and the biggest swing highlighted
   - reaction explanation: attention vs. his previous games, how many posts named him, how many
-    used critical and positive words, and the net tone; then the top 5 posts/videos
+    read as critical or positive toward him, and the net tone; then the top 5 posts/videos
   - source links: PFR box score, ESPN recap and play-by-play, PFR game log, ESPN player page,
     Wikipedia pageviews, Reddit threads
 - **`--site` build:** leaves out copied Reddit/YouTube text and keeps the links (YouTube API policy).
 
-## Data collection (status Dec 2, 4:30 p.m.)
+## Data collection (status Dec 5)
 Everything runs on Owen's desktop
 (`C:\Users\odogu\.vscode\nfl-perception-graphing\nfl-perception-graphing`). The data lives in
 `data/` (gitignored). Collectors save progress and skip finished work, so re-running is safe.
@@ -186,26 +193,27 @@ Everything runs on Owen's desktop
   - Known gaps (Dec 3 audit): `2022_04_ARI_CAR` and `2022_04_NE_GB` have only empty r/nfl
     threads; `2026_08_MIN_DET` has no r/nfl thread.
 
-### YouTube — first 100 channels done Dec 2; crawling the rest
+### YouTube — done Dec 4 (all 392 channels; confirmed Dec 5)
 - **Discovery:** `youtube_channel_candidates.csv` lists 392 channels, sorted by search hits, all
-  `keep` = TRUE. Trimming off-topic channels is deferred until after the crawl.
+  `keep` = TRUE. Trimming off-topic channels was deferred until after the crawl.
   - The first crawl ran with `--limit 100`. Channels 76-100 (2 hits each) still added about as
     many shorts naming players as the top 25, so on Dec 2 evening we decided to crawl the other
-    292 too (`youtube-crawl` with no `--limit`; it skips finished channels).
-  - Progress: 149 of 392 crawled by Dec 2 evening (288,538 shorts). That run then crashed on a
-    network timeout (before the retry fix below). Expect several days of quota.
+    292 too.
   - **If channels are trimmed later:** `youtube-match` still tags every crawled channel. It needs to
     filter by `keep` first.
-- **Crawl:** `youtube_raw_videos.parquet` holds every upload of 180 s or less since July 2021
-  (235,635 shorts from the first 100 channels, 2021-07-01 to 2026-12-02).
+- **Crawl finished Dec 4, 4:48 p.m.** `youtube_raw_videos.parquet` holds every upload of 180 s or
+  less since July 2021: 596,623 shorts from 390 channels (2 channels have none), 2021-07-01 to
+  2026-12-04. Re-running `youtube-crawl` now prints nothing (no channels left) and silently re-tags.
+  - One channel listed 3 videos twice; none of them name a player, so it's harmless.
   - Views and likes are a snapshot from crawl time (they differ by crawl date; labels don't use them).
-  - `youtube_crawled_channels.txt` lists finished channels, including ones with 0 shorts, so
-    restarts don't re-crawl them.
+  - "Done" means the channel has shorts in the raw file **or** is in `youtube_crawled_channels.txt`.
+    The txt file was added partway through, so it lists only 244 channels; counting it alone
+    makes the crawl look unfinished.
   - Network errors: `_get` retries 6 times (waits 10 s up to 120 s). A channel that still fails
     is skipped, retried once at the end, and printed. Running the command again fills it in.
   - Player tagging runs automatically only when a crawl finishes without hitting the quota.
-  - Volume grows fast: about 1.5k shorts (2021), 10k, 17.5k, 31k, 58k, then 117k (2026). So
-    YouTube says little about 2021-23.
+  - Volume grows fast: about 6k shorts (2021, from July), 29k, 47k, 89k, 150k, then 276k (2026).
+    So YouTube says little about 2021-23.
 - **Tagging:** `match_players` searches title + description against the whole league, using full
   names and nicknames only (no last names). Tone comes from the title only.
   - Re-tagged Dec 2 with the fixed matcher (`youtube-match`): 39,131 shorts name a player,
@@ -235,11 +243,19 @@ Everything runs on Owen's desktop
   - and never "Washington".
 - **Everyday-word last names** (`WORD_NAMES`: Love, Hurts, Cook, Young, Chase, Long, Rush,
   Downs, Likely, ...) count only when Capitalized or ALL CAPS.
+- **Someone else's first name (added Dec 7, from the hand-label "not him" rows):** a last name
+  alone is skipped when one Capitalized word comes right before it mid-sentence and that word isn't
+  his first name ("Zach Wilson" in a 2024 Jets thread is not Garrett Wilson; "Jerry Jones",
+  "Kylie Kelce", "Ben Johnson", "Barry Sanders"). Kept: short forms and misspellings of his first
+  name (same first 3 letters, `SHORT_FIRST`, or similar spelling), sentence/line starts, runs of
+  3+ Capitalized words (lists without commas, middle names), other names, teams, swear words,
+  nickname words ("King Henry", "Hollywood Brown"). Drops about 1.2% of mentions; about 88% of the
+  sampled drops were right. Still missed: "Jason Kelce" at the start of a line.
 - **Other rules:**
   - Ignored phrases: "Hall of Fame", "Ford Field", "Taylor Swift".
   - A name that fits two players is dropped (the two Josh Johnsons).
   - Nicknames live in `NICKNAMES` (Tua, Dak, Lamar, MHJ, BTJ, JSN, ...).
-- **After any edit here or in the tone lists:** run `reddit-recount` and `youtube-match`.
+- **After any edit here or in `src/football_tone.py`:** run `reddit-recount` and `youtube-match`.
 
 ## Label definition (changed Dec 2)
 - **Spikes:** each spike is log((this game's attention + 1) / (mean over his previous 4 games + 1)).
@@ -252,15 +268,76 @@ Everything runs on Owen's desktop
   - The overall spike is the mean of the available ones. A reaction needs at least 1.5×.
   - The first version compared Wikipedia with the 14 days before the game, which flagged 72% of
     games: every game day looked like a spike.
-- **Tone:** (positive − critical) / (positive + critical), over the comments and titles that use
-  tone words.
+- **Tone:** (positive − critical) / (positive + critical), over the comments and titles with a
+  clear tone toward him.
   - It needs at least `MIN_TONED_ITEMS` = 3.
-  - Dropped from the word lists Dec 4: "special" (special teams), "mid" (midfield), "interview"
-    (post-game interview), and the play words "fumble(d)", "dropped" and "pick six", which leaked
-    turnover stats into the label. Reddit critical words fell 25% and positive words 13%.
   - Above +0.2 is favorable, below −0.2 unfavorable. Mixed tone or too few items means no label
     (`MIXED_POLICY` = "drop").
   - The first version divided by all mentions, so almost nothing passed ±0.2.
+- **Per-comment tone (`src/football_tone.py`, since Dec 5):** VADER plus football rules, scored
+  separately for each player a comment names. A comment counts as positive at +0.3 or above and
+  critical at −0.3 or below (`COMMENT_TONE_CUT`).
+  - **VADER** (Hutto & Gilbert 2014) is a word list rated by people plus grammar rules (negation,
+    "but", caps, "!"). It isn't a trained model, so it fits the no-pre-trained-modules rule.
+  - **His part only:** names are masked (Love, Hurts, Worthy carry no tone). Each clause naming him
+    counts, plus the clauses after it, until one names another player, a head coach, or a unit
+    (defense, offense, O-line, run game, passing game, refs, OC, play calling; offense / run game /
+    passing game added Dec 7). Team names were tried as units on Dec 7 and dropped: no evidence. Clauses end at . ! ? ; ")" dashes "but" "while"
+    "though"; commas don't end them, because they separate lists of players.
+  - **Phrase rules → scored marker words**, so negation still works: "can't catch / can't read a
+    defense / looked lost / lost a step / happy feet / mid / washed / bench him" are critical; "can't
+    be tackled / nobody can cover him / he's HIM / what a catch / cooking / proved them wrong / on
+    fire" are positive. "Lost for the season" is neutral.
+  - **Added Dec 7 from half A of the hand-label check:** "bench / cut / trade" + his name (only
+    "bench him" worked before) and "needs to make better decisions" are critical; "he's the man"
+    is positive; "not good enough" is critical but "good enough" is neutral; sympathy ("feel bad
+    for him", "poor guy") and being on the receiving end ("they wrecked Burrow") are neutral;
+    injury-report words ("questionable", "suffered", "torn") are neutral.
+  - **Word overrides:** slang VADER reads backwards is flipped ("sick", "nasty", "destroys",
+    "joke"). Result, injury and play words are neutral ("win", "lost", "injury", "healthy",
+    "missed", "offensive", "block", "Super Bowl"), so the score and the stats don't leak in.
+    Fillers and conversation words are neutral too ("like", "pretty", "yeah", "agree"). Emojis:
+    🐐 🔥 🤡 🗑️ are mapped, the rest dropped (VADER reads 😱 😭 as fear and sadness).
+  - **YouTube:** the title only. His part if the title names him, the whole title if it names no
+    one, no tone if it names only other players or head coaches (coaches' full names, added Dec 7:
+    "Brian Daboll Is the NFL's BIGGEST FRAUD" was counted against Jaxson Dart).
+  - **Prototype test (80 random threads):** comments with a tone for the player they name went
+    from 17% (keywords) to 53%; player-games with 3+ toned items from 22% to 40%. When both found
+    a tone, they agreed on direction 76% of the time. The winners-vs-losers gap in net tone fell
+    from 0.62 to 0.33.
+  - **Still wrong:** sarcasm ("great job Goff, three picks"), "people said he was washed" without
+    a clear phrase, and name-matcher slips ("Love all you guys" counted as Jordan Love).
+  - The old keyword method (`text_tools.tone`) is kept for comparison. Its Dec 4 removals
+    ("special", "mid", "interview", "fumble(d)", "dropped", "pick six") are carried over.
+  - **Applied Dec 5, 4:31 p.m.** (`reddit-recount` + `youtube-match` run from Claude's session; the
+    keyword-era files are backed up only in the session scratchpad):
+    - Mentions are unchanged at 449,992. Reddit critical went from 45,894 to 109,639 and positive
+      from 34,370 to 125,979. Saved toned comments went from 81,671 to 239,275 (each with
+      `tone_score`). YouTube critical went from 1,710 to 7,590 and positive from 4,038 to 23,488.
+    - **Labels (old → new):** favorable 784 → 1,871, unfavorable 899 → 745, unlabeled 4,442 →
+      3,509; none is unchanged at 27,281. Training years: 874 favorable, 377 unfavorable. Spike
+      games with 3+ toned items went from 2,132 to 3,418.
+    - **Less tied to the result:** among labeled reactions, the favorable share is 92% after a win
+      and 46% after a loss (old: 82% and 16%).
+    - Flipped games checked by hand mostly improved (Dalvin Cook's 205-yard game 2021_14_PIT_MIN
+      was unfavorable before). Misreads seen: wishes ("I'd love to see Winston do…") and sarcasm.
+    - **Open question (answered Dec 7):** the new tone leans positive (2.5 favorable per
+      unfavorable). The hand-label check says the lean is real, not a tone bias: on Reddit Owen's
+      labels have 1.1 positive per critical comment and so does the method. The ±0.3 cut stays
+      (a higher positive cut only lowered macro-F1).
+  - **Hand-label check results (Dec 7, all 300 labeled):** Reddit accuracy 45% → 47% after the
+    half-A fixes (keywords 39%), macro-F1 0.46 → 0.48; YouTube 61% → 63%. **Half B, the number
+    for the report, went 46% → 43% (macro-F1 0.46 → 0.44)**: only 4 of 144 half-B rows changed
+    (1 fixed, 3 broken), well within the ±7-point interval. On 150 fresh threads the fixes changed
+    2.1% of calls, and a read-through of 45 of them found about 26 better, 12 worse. Most remaining
+    errors are sarcasm, memes, fantasy talk, or need the thread for context.
+  - **Applied Dec 7, 12:52 a.m.** (`reddit-recount` + `youtube-match` from Claude's session; the
+    Dec 5 files are backed up only in the session scratchpad): Reddit mentions 449,992 → 444,869
+    (the first-name rule), critical 109,639 → 108,857, positive 125,979 → 123,214. YouTube
+    critical 7,590 → 7,717, positive 23,488 → 23,363. Labels: favorable 1,871 → 1,863, unfavorable
+    745 → 764, unlabeled 3,509 → 3,493, none 27,281 → 27,286; training years 864 favorable, 385
+    unfavorable. Example: in 2024_08_BAL_CLE, 19 comments trashing safety Eddie Jackson had been
+    counted as criticism of Lamar Jackson.
 - **Trial run on real data (Dec 2):**
   - Run into a scratch folder with partial Reddit. It ran end to end with no errors.
   - Labels: 27,258 none, 113 favorable, 106 unfavorable, 5,929 unlabeled.
@@ -269,6 +346,30 @@ Everything runs on Owen's desktop
   - On the 2025 games with Reddit collected: about 3% favorable and 3.5% unfavorable.
   - Q6 (real data, preliminary): same-game R² 0.50 for fantasy vs. 0.32 for efficiency; about
     0.04 for both on the next game.
+- **Trial build Dec 4** (full 20 trials, about 79 min, in scratch; this build was also pushed to Pages):
+  - Labels: 27,281 none, 784 favorable, 899 unfavorable, 4,442 unlabeled. Training years:
+    364 favorable, 446 unfavorable.
+  - Test macro-F1: MLP all 0.476, MLP fantasy 0.451, MLP efficiency 0.414; logistic regression
+    0.432 / 0.431 / 0.375. The MLP beats logistic regression and fantasy beats efficiency in
+    every pair (the bootstrap CIs exclude 0).
+  - Precision on favorable/unfavorable is only 12-21%: many false alarms.
+- **Trial build Dec 7** (full 20 trials, about 75 min, scratch folder in Claude's session; pushed
+  to Pages because Owen asked). Data: the Dec 7 tone rules and matcher; Wikipedia still through
+  Dec 1 without the redirect fix; 2026 through week 12.
+  - Labels: 27,286 none, 1,863 favorable, 764 unfavorable, 3,493 unlabeled. Training years:
+    864 favorable, 385 unfavorable.
+  - Test macro-F1: MLP all **0.475**, MLP efficiency 0.458, MLP fantasy 0.453; logistic regression
+    all 0.445, fantasy 0.442, efficiency 0.387.
+  - **MLP beats logistic regression** in every group (bootstrap CIs exclude 0; fantasy only just:
+    +0.010, CI 0.000 to 0.020).
+  - **Q2 changed from Dec 4:** for the MLP, fantasy and efficiency now tie (fantasy − efficiency
+    −0.006, CI −0.022 to +0.009); for logistic regression, fantasy still wins clearly (+0.055).
+    "All" beats both single groups for the MLP.
+  - Precision: favorable 21-30%, unfavorable 8-12%; recall 56-73% and 29-69%. Still many false
+    alarms, especially for unfavorable.
+  - Q6 unchanged: same-game R² 0.50 fantasy vs 0.32 efficiency, about 0.04 for the next game.
+  - Logistic regression printed "max_iter reached" warnings in some tuning trials (L1 penalty,
+    saga solver, max_iter 5000). Minor; worth scaling-check or a higher max_iter before the final run.
 
 ## Next steps
 1. **Reddit is done, with the 4 audit fixes applied (Dec 4, 7:42 p.m.).** Checked afterwards:
@@ -277,19 +378,52 @@ Everything runs on Owen's desktop
      `2025_12_MIN_GB` and `2026_02_MIN_CHI` have no Vikings thread, so they count as missing.
    - 59 of 3,076 team-games lack full Reddit coverage (28 are Bucs 2021-22).
    - YouTube was re-tagged with the new tone words: 74,729 shorts name 953 players.
-   **Let the YouTube crawl finish** (244 of 392 channels on Dec 4): re-run `youtube-crawl` after
-   each 2 a.m. Central quota reset until it stops listing skipped channels, then run
-   `youtube-match` once more.
-2. **Spot-check the tone keyword lists** (`src/text_tools.py`) against a few hundred real
-   comments/titles. A sample spreadsheet for hand-labeling was offered. Then run
-   `reddit-recount` and `youtube-match`.
+   **YouTube is done too** (all 392 channels; finished Dec 4, confirmed Dec 5). The tags are
+   current; `youtube-match` is needed again only after editing `src/text_tools.py` or
+   `src/football_tone.py`.
+2. **Check the new tone method against hand labels: DONE Dec 7. Stop tuning.**
+   - Owen re-checked 16 inconsistent rows (`tone_check.py label --items ...`, added Dec 7) and
+     settled on one rule: **defending him, or blaming the coaches instead of him, is p** (12 rows
+     changed, all to p). Row 271 (blames the play design, says nothing about Burks) stayed c.
+   - **Numbers for the report (half B, never used for tuning):** Reddit accuracy **41%** (95% CI
+     33-50%) vs keywords 31% (23-40%); macro-F1 **0.41** (0.32-0.49) vs 0.27 (0.19-0.35). The
+     method finds 37% of real positive comments (keywords 14%) and 34% of real criticism (11%);
+     right 59% / 47% of the time when it calls positive / critical. YouTube half B (27 rows): 61% vs
+     48%, macro-F1 0.51 vs 0.29. Full sample (234 Reddit rows): 45% (39-51%) vs 36%.
+   - **Main weakness for the report:** comments defending a player against critics ("y'all will
+     blame everything on Mariota"): the method called 1 of the 15 re-checked defending rows
+     positive (9 neither, 5 critical), because their negative words are about the critics. Plus
+     sarcasm and memes. So it under-calls positive: Owen's labels have 1.4 positive per critical,
+     the method 1.1. The favorable lean of the labels is therefore not inflated by the method.
+   - **Why stop:** Claude has read half B's text while checking labels, so a new rule for defending
+     comments ("blame it on him") would be tuned on the test half. A further round would need
+     fresh hand labels.
+   The 300 rows are picked (Dec 5): 240 Reddit
+   pairs from 300 random threads and 60 YouTube titles, 1/3 each that the method calls positive,
+   critical or neither. Owen labels them with `python tone_check.py label`, a local page
+   (127.0.0.1) where the keys p / c / n / x (x = the name isn't him) save each label at once to
+   `data/perception/tone_check_labels.csv`. His PC has no Excel or LibreOffice (`start` on .xlsx
+   opens ChatGPT), so the `.xlsx` copy is only for a machine with a spreadsheet program.
+   `python tone_check.py score` reports accuracy, macro-F1, precision/recall, the
+   positive-per-critical ratio (his labels vs. each method) and a cutoff scan.
+   - Neither the page nor the sheet shows the methods' calls, so they can't sway the labels; `score`
+     weights rows back to how common each call is. The sample's counts matched
+     `reddit_mentions.parquet` 100%.
+   - **Halves:** change rules only from half A's misreads (`tone_check_misses.csv`); report half B,
+     which stays untouched. `score` re-scores with the current `football_tone.py`.
+   - After any rule change, run `reddit-recount` and `youtube-match`.
+   - Never `make --force` once Owen has labels: it picks new rows, so his labels no longer fit them
+     (they're moved to `tone_check_labels_old.csv`, not deleted).
 3. **Decide the data cutoff for 2026 games.** The current data runs through Nov 30. Later games
    need the 2026 caches deleted, Reddit 2026 re-run, and a Wikipedia refresh.
 4. **Wikipedia:** write the refresh mode and the redirect fix, and run them just before the final run.
-5. **Final run:** `python run_pipeline.py` (full: 20 trials). Check the label balance, then run
+5. **Final run:** `python run_pipeline.py` (full: 20 trials). Pages currently shows the **Dec 7
+   trial build** (Owen asked to publish it): complete Reddit and YouTube data with the Dec 7 tone
+   rules and matcher, but Wikipedia only through Dec 1 and without the redirect fix. The final
+   `build_explorer.py --site` replaces it. Check the label balance, then run
    `make_charts.py` and `build_explorer.py --site`.
-6. **Commit and push:** the Dec 2 code changes (collectors, `text_tools.py`, `labels.py`,
-   `config.py`, `build_explorer.py`), then `docs/` after the final build.
+6. **Commit and push:** the Dec 5 tone switch and the Dec 7 fixes were committed and pushed on
+   Dec 7 together with the trial page. After the final build, commit `docs/` again.
 7. **Write the report and poster.** A QR code to the Pages URL for the poster was offered.
 
 ## Conventions
@@ -304,4 +438,4 @@ Everything runs on Owen's desktop
 - **Before editing `build_explorer.py`, make sure you have his latest version.** He has edited
   on the desktop.
 - **Data credits:** nflverse (nflreadpy). FTN charting data is CC-BY-SA 4.0, credit FTN Data via
-  nflverse.
+  nflverse. Tone: VADER (Hutto & Gilbert 2014, vaderSentiment, MIT license).

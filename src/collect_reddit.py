@@ -31,6 +31,7 @@ import pandas as pd
 import requests
 
 import config
+from src.football_tone import tone_for
 from src.text_tools import build_matcher, tone
 
 API = "https://arctic-shift.photon-reddit.com/api"
@@ -166,28 +167,64 @@ def _permalink(c):
     return f"https://www.reddit.com/comments/{thread}/_/{c.get('id', '')}/"
 
 
-def count_mentions(comments, matcher):
-    """Per player: comments mentioning him, and how many of those are critical/positive/off-field.
-    Also returns the toned comments themselves, so each label can be traced back to its posts."""
-    counts, items = {}, []
+def comment_tones(comments, matcher, other_names=(), context_matcher=None, context_ids=frozenset()):
+    """For every (comment, player it names): yields (comment, text, spans, player_id,
+    critical, positive, offfield, tone_score). Tone is football_tone, scored on his part of
+    the comment; off-field words count anywhere in it.
+    other_names: the head coaches' names (a clause about them is not about the player).
+    context_matcher / context_ids: inside a team sub, the game-wide matcher and the opponent's
+    player ids. Opponents are never counted there; their names only end a player's part."""
     for c in comments:
         body = c.get("body", "")
-        ids = matcher(body)
-        if not ids:
+        text, spans = matcher.find(body)
+        if not spans:
             continue
-        crit, pos, off = tone(body)
-        for pid in ids:
-            row = counts.setdefault(pid, [0, 0, 0, 0])
-            row[0] += 1
-            row[1] += crit
-            row[2] += pos
-            row[3] += off
-            if crit or pos or off:
-                items.append({"player_id": pid, "comment_id": c.get("id"),
-                              "created_utc": c.get("created_utc"), "score": c.get("score"),
-                              "text": body[:300], "critical": crit, "positive": pos,
-                              "offfield": off, "url": _permalink(c)})
+        if context_matcher is not None:
+            spans += [s for s in context_matcher.find(body)[1] if s[2] in context_ids]
+        off = tone(body)[2]
+        for pid in {p for _, _, p in spans if p not in context_ids}:
+            crit, pos, tone_score = tone_for(text, spans, pid, other_names)
+            yield c, text, spans, pid, crit, pos, off, tone_score
+
+
+def count_mentions(comments, matcher, other_names=(), context_matcher=None, context_ids=frozenset()):
+    """Per player: comments mentioning him, and how many of those read as critical / positive
+    toward him or use off-field words (see comment_tones for the arguments).
+    Also returns the toned comments themselves, so each label can be traced back to its posts."""
+    counts, items = {}, []
+    for c, _, _, pid, crit, pos, off, tone_score in comment_tones(
+            comments, matcher, other_names, context_matcher, context_ids):
+        row = counts.setdefault(pid, [0, 0, 0, 0])
+        row[0] += 1
+        row[1] += crit
+        row[2] += pos
+        row[3] += off
+        if crit or pos or off:
+            items.append({"player_id": pid, "comment_id": c.get("id"),
+                          "created_utc": c.get("created_utc"), "score": c.get("score"),
+                          "text": c.get("body", "")[:300], "critical": crit, "positive": pos,
+                          "offfield": off, "tone_score": round(tone_score, 3), "url": _permalink(c)})
     return counts, items
+
+
+def game_matchers(game, roster, others=None):
+    """The name matchers for one game's threads: ({"nfl": both teams, team sub: that team's
+    players}, {team sub: the opponent's player ids}, the head coaches' names for tone).
+    roster: players who appeared in the game. others: teammates who sat out but block a
+    shared last name (see build_matcher)."""
+    coaches = [str(game.get(k) or "").split()[-1] for k in ("home_coach", "away_coach")
+               if str(game.get(k) or "").strip()]        # "Ben Johnson" is not Roschon Johnson
+    coach_names = [w for k in ("home_coach", "away_coach") for w in str(game.get(k) or "").split()
+                   if re.fullmatch(r"[A-Za-z][A-Za-z'\-]{2,}", w)]   # for tone: a clause about the coach
+    subs = {"nfl": build_matcher(roster, exclude_last=coaches, others=others)}  # unique across both teams
+    opponents = {}
+    for team in (game["home_team"], game["away_team"]):
+        if team in TEAM_SUBS:                           # inside a team sub, use that roster
+            subs[TEAM_SUBS[team]] = build_matcher(
+                roster[roster["team"] == team], exclude_last=coaches,
+                others=None if others is None else others[others["team"] == team])
+            opponents[TEAM_SUBS[team]] = frozenset(roster.loc[roster["team"] != team, "player_id"])
+    return subs, opponents, coach_names
 
 
 def kickoff_utc(game):
@@ -249,15 +286,7 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
         saved for the game, so it is retried (at the end of this run, and on any re-run)."""
         g_rows, g_texts, g_found, ok = [], [], [], True
         kickoff = kickoff_utc(game)
-        coaches = [str(game.get(k) or "").split()[-1] for k in ("home_coach", "away_coach")
-                   if str(game.get(k) or "").strip()]        # "Ben Johnson" is not Roschon Johnson
-        others = others_by_game.get(game["game_id"])
-        subs = {"nfl": build_matcher(roster, exclude_last=coaches, others=others)}  # unique across both teams
-        for team in (game["home_team"], game["away_team"]):
-            if team in TEAM_SUBS:                           # inside a team sub, use that roster
-                subs[TEAM_SUBS[team]] = build_matcher(
-                    roster[roster["team"] == team], exclude_last=coaches,
-                    others=None if others is None else others[others["team"] == team])
+        subs, opponents, coach_names = game_matchers(game, roster, others_by_game.get(game["game_id"]))
         for sub, matcher in subs.items():
             online = not recount and (not research_subs or sub in research_subs)
             if not online:
@@ -283,7 +312,10 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                     continue
                 g_found.append({"game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"],
                                 "thread_title": t.get("title", ""), "n_comments": len(comments)})
-                counts, items = count_mentions(comments, matcher)
+                counts, items = count_mentions(
+                    comments, matcher, coach_names,
+                    context_matcher=subs["nfl"] if sub in opponents else None,
+                    context_ids=opponents.get(sub, frozenset()))
                 g_rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
                             "thread_id": t["id"], "thread_title": t.get("title", ""),
                             "mentions": c[0], "critical": c[1], "positive": c[2], "offfield": c[3]}

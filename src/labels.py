@@ -12,7 +12,8 @@ Per player-game we compute
   yt_spike        log((Shorts naming him, 7 days from game day + 1) / (mean over previous 4 games + 1))
   spike           mean of the available spikes
   net_tone        (positive - critical) / (positive + critical), over the Reddit comments and
-                  YouTube titles about him that use tone words (most use none)
+                  YouTube titles about him with a clear tone toward him (src/football_tone.py:
+                  VADER + football rules, scored on his part of the comment, cut at +/-0.3)
 and the label: 0 none (spike below 1.5x), 1 favorable (net tone > +0.2),
 2 unfavorable (net tone < -0.2). Fewer than 3 toned items, or mixed tone -> no label (dropped).
 Every spike compares a game with his own previous games, so a normal game day is not a spike

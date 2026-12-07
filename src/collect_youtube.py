@@ -7,7 +7,8 @@ and pull durations/stats (videos.list, 1 unit per 50 videos).
 Set the key first:  export YOUTUBE_API_KEY=...
 Output: data/perception/youtube_videos.parquet with one row per (video, player mentioned):
 player_id, video_id, channel_id, published_at, title, duration_s, views, likes,
-critical, positive, offfield, url. Each video is also the "evidence" shown for a label.
+critical, positive, offfield, tone_score, url. Each video is also the "evidence" shown for a
+label. Tone: football_tone.title_tone on the title (his part of it if the title names him).
 
 Notes: Shorts exist from 2021; the API has no Shorts flag, so we keep videos <= 180 s.
 View counts are today's totals (and Shorts views were redefined on 2025-03-31), so the
@@ -21,6 +22,7 @@ import pandas as pd
 import requests
 
 import config
+from src.football_tone import title_tone
 from src.text_tools import build_matcher, tone
 
 API = "https://www.googleapis.com/youtube/v3"
@@ -174,19 +176,34 @@ def crawl_channels(channel_ids):
     return raw
 
 
+def head_coach_names(seasons=config.SEASONS):
+    """Every head coach's full name in these seasons ("Brian Daboll"): a title about a coach is
+    not about his players (see football_tone.title_tone)."""
+    from src import nflverse_data as nd
+    s = nd.load_schedules(seasons)
+    return tuple(sorted({str(n).strip() for k in ("home_coach", "away_coach") for n in s[k].dropna()
+                         if str(n).strip()}))
+
+
 def match_players(raw, players):
     """Tag each video with the players named in its title or description.
     players: DataFrame(player_id, player_display_name) for the whole league. Last names are
     not used here (no game context), only full names and nicknames."""
     matcher = build_matcher(players, allow_last_name=False)
+    coaches = head_coach_names()
     rows = []
     for v in raw.to_dict("records"):
-        text = f"{v['title']} {v.get('description', '')}"
-        crit, pos, off = tone(v["title"])               # tone from the title only
-        for pid in matcher(text):
+        ids = matcher(f"{v['title']} {v.get('description', '')}")
+        if not ids:
+            continue
+        title, spans = matcher.find(v["title"])          # tone from the title only
+        off = tone(v["title"])[2]
+        for pid in ids:
+            crit, pos, tone_score = title_tone(title, spans, pid, coaches)
             rows.append({**{k: v[k] for k in ("video_id", "channel_id", "published_at", "title",
                                                "duration_s", "views", "likes")},
                          "player_id": pid, "critical": crit, "positive": pos, "offfield": off,
+                         "tone_score": round(tone_score, 3),
                          "url": f"https://www.youtube.com/shorts/{v['video_id']}"})
     out = pd.DataFrame(rows)
     out.to_parquet(config.PERCEPTION_DIR / "youtube_videos.parquet", index=False)

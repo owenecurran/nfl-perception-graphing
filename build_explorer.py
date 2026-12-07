@@ -1008,11 +1008,11 @@ tr.selected { background: var(--grid); font-weight: 600; }
     sec(box, `Reaction: ${LABEL_NAMES[g.label]}`);
     const facts = [];
     if (mult != null) facts.push(`Attention was ${mult.toFixed(1)}× his previous games (a reaction needs ${thr.toFixed(1)}×).`);
-    if (items) facts.push(`${items} posts and Shorts named him: ${crit || 0} used critical words, ${pos || 0} positive.`);
+    if (items) facts.push(`${items} posts and Shorts named him: ${crit || 0} read as critical of him, ${pos || 0} as positive.`);
     if (g.label === -1) facts.push(mult == null ? "No attention data for this game." : mult < thr ? "" :
-      toned < DATA.minToned ? `Too few posts with tone words (under ${DATA.minToned}) to judge the tone.`
+      toned < DATA.minToned ? `Too few posts with a clear tone (under ${DATA.minToned}) to judge the tone.`
                             : `Tone was mixed (net between −${m} and +${m}), so no label.`);
-    if (g.label === 1 || g.label === 2) facts.push(`Net tone ${fmt((pos - crit) / toned)} (positive minus critical, out of the ${toned} with tone words) → ${LABEL_NAMES[g.label].toLowerCase()}.`);
+    if (g.label === 1 || g.label === 2) facts.push(`Net tone ${fmt((pos - crit) / toned)} (positive minus critical, out of the ${toned} with a clear tone) → ${LABEL_NAMES[g.label].toLowerCase()}.`);
     for (const f of facts.filter(Boolean)) box.appendChild(el("div", { style: "font-size:12px;margin:2px 0" }, f));
     if (g.ev) {
       sec(box, "Posts and videos behind it");
