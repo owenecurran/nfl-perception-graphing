@@ -23,18 +23,28 @@ tune 2024, test 2025-26.
 Research questions:
 - **Q1** How do fantasy and bettable stats change attention and perception?
 - **Q2** Does fantasy outweigh efficiency?
+  - **Q2 by audience** (added Dec 12, `analysis.audience_split`): own team's subreddit vs. r/nfl.
+    Does each audience's attention and tone follow fantasy, efficiency, or the result?
 - **Q3** Lucky games (inefficient but above expected) vs. unlucky games (efficient but below expected)
+  - **Q3 luck** (added Dec 12, `analysis.q3_luck`): fantasy points split into what his chances
+    should have produced, TDs above expected ("TD luck") and yards/catches above expected. Is a
+    point of each kind rewarded the same?
 - **Q4** Are spikes bigger after unexpectedly high or low games? News weeks are excluded.
 - **Q5** Snap-count limits vs. criticism
 - **Q6** Do low-attention stats predict win probability added better than fantasy stats?
+- **Extras added Dec 12** (Owen decides what goes in the report): pay and pedigree
+  (`analysis.pay_and_pedigree`: are highly paid / first-round players judged differently for the
+  same game?), and two label checks (`source_agreement`, `reaction_duration`).
 
 ## Commands
 ```powershell
 python run_pipeline.py --synthetic --quick   # test on FAKE perception data (outputs/SYNTHETIC_TEST_ONLY)
 python run_pipeline.py                       # real run (needs data/perception from the collectors)
-python make_charts.py                        # 9 figures -> outputs/<run>/figures (# %% cells for VS Code)
+python make_charts.py                        # 13 figures -> outputs/<run>/figures (# %% cells for VS Code)
 python build_explorer.py --site              # interactive page -> outputs/<run>/player_explorer.html + docs/index.html
 python collect_data.py wikipedia|reddit|youtube-discover|youtube-crawl [--seasons ...] [--limit N]
+python collect_data.py youtube-update                 # new Shorts since each channel's last crawl (needs the key)
+python collect_data.py wikipedia-update               # redirect views (renamed articles) + refresh to today
 python collect_data.py reddit-recount|youtube-match   # offline: redo counts/tags after editing src/text_tools.py or src/football_tone.py
 python collect_data.py reddit --research-teams MIN    # re-search one team's sub (after editing POSTGAME_BY_SUB)
 python tone_check.py make|label|score                 # hand-label check of comment tone (label = page in the browser)
@@ -43,17 +53,25 @@ python tone_check.py make|label|score                 # hand-label check of comm
 `metrics_test.csv` exist, and fall back to synthetic otherwise.
 
 ## Layout
-- **`config.py`** — seasons and splits, label thresholds (`SPIKE_THRESHOLD`, `TONE_MARGIN`,
+- **`config.py`** — seasons and splits, the data cutoff (`LAST_WEEK = {2026: 14}`, applied in
+  `nflverse_data._regular_season`, so no loader returns later weeks), label thresholds (`SPIKE_THRESHOLD`, `TONE_MARGIN`,
   `MIN_TONED_ITEMS`), clutch settings, `CONTACT_EMAIL`, `REDDIT_MAX_COMMENTS`.
 - **`src/nflverse_data.py`** — cached nflverse loaders.
   - `_cached(..., required=[...])` re-downloads a cache only when a required column is missing. It
     never refreshes by date (see "nflverse caches" below).
   - Seasons are cast to `int`, because nflreadpy rejects numpy ints.
+  - Added Dec 12: `load_ff_opportunity` (ffopportunity expected points; season/week come as
+    text and are cast; team-level rows dropped) and `load_contracts` (one file, cached once).
 - **`src/features.py`** — the player-game table.
   - Feature groups: `FANTASY` (uses `turnovers`), `TRADITIONAL`, `EFFICIENCY_CORE`/`EFFICIENCY`, `CONTEXT`.
   - `_clutch`: game-winning TD, game-winning drive (including FG drives), clutch drops, clutch EPA, key plays.
   - `_turnovers`: an INT off a receiver's hands goes on the receiver (FTN `is_drop`, 2022+); lost fumbles go to the fumbler.
+  - `add_pay_and_draft` (Dec 12): `cap_pct` (contract in force that season), `pay_z` (within
+    position), `draft_pick`, `first_round`. Analysis only, not model inputs.
 - **`src/expected.py`** — pre-game expected PPR and `surprise_z` (the x-axis).
+  - `add_opportunity` (Dec 12): `chances_ppr`, `td_over_ppr`, `yards_over_ppr` from
+    ffopportunity (in-game, so analysis only). 89% of player-games match; the rest had no
+    targets, carries or passes. Its scoring matches player_stats PPR (checked).
 - **`src/flags.py`** — news flags with detail text. Rest days are not counted as injuries.
 - **`src/impact.py`** — ridge model: efficiency stats → total WPA, giving `impact_z` (the y-axis).
   Saves `impact_weights.csv`. Q6 is here too.
@@ -63,6 +81,9 @@ python tone_check.py make|label|score                 # hand-label check of comm
   - RB/WR/TE turnover lines are one-sided: they appear only when the player had a turnover.
   - Optional real lines: `data/perception/prop_lines.csv`. Spread and total come from schedules.
 - **`src/labels.py`** — spikes, tone, labels, off-field flags (rules in "Label definition" below).
+  - Also saves the Reddit counts and spike split by audience (`own_sub_*` = his team's
+    subreddit, `rnfl_*` = r/nfl). The label uses only the totals; tone totals are summed from
+    named columns, so the audience columns are never counted twice.
   - `build_evidence` saves the posts/videos behind each label.
   - `synthetic_perception` and `synthetic_evidence` are FAKE data for testing only.
 - **`src/text_tools.py`** — `build_matcher` (player names in text; `.find` gives each name's
@@ -72,7 +93,10 @@ python tone_check.py make|label|score                 # hand-label check of comm
   "Label definition" below). Needs `pip install vaderSentiment`.
 - **`src/models.py`, `src/train.py`, `src/evaluate.py`** — MLP and logistic regression, random
   search, refit, macro-F1, player-clustered bootstrap.
-- **`src/analysis.py`** — Q1 lines vs. reaction, Q3, Q4, Q5.
+- **`src/analysis.py`** — Q1 lines vs. reaction, Q3, Q4, Q5, and Q2 by audience
+  (`audience_split` → `audience_summary.csv`, `audience_agreement.csv`, `audience_effects.csv`;
+  Figure 10), Q3 luck (`q3_luck.csv`, Figure 12), pay and pedigree (`pay_pedigree.csv`,
+  Figure 13), label checks (`source_agreement.csv`; `reaction_duration*.csv`, Figure 11).
 - **`collect_data.py`** — runs the collectors and the two offline steps; checks the YouTube key format.
 - **`src/collect_*.py`** — collectors; see "Data collection" below. In `collect_reddit.py`,
   `game_matchers` (one game's name matchers) and `comment_tones` (each comment-player pair) are
@@ -113,9 +137,13 @@ Everything runs on Owen's desktop
 - These files never refresh by date. The 2026 files were downloaded Dec 1-2, so they include games
   through **Nov 30 (2026 week 12, 179 games)**.
 - To include later games, delete the `*_2026.parquet` files. Then re-run Reddit for 2026 (only new
-  games get collected) and refresh Wikipedia.
+  games get collected), refresh Wikipedia and update YouTube (full steps: Next step 3).
+- **Cutoff (decided Dec 12): 2026 week 14** (last game Mon Dec 14; week 15 starts Thu Dec 17).
+  `config.LAST_WEEK` drops later weeks from every nflverse loader, so a late download can't add them.
 - The first real-data trial (Dec 2) downloaded play-by-play, snaps, injuries, FTN, PFR and trades.
   The final run reuses those files.
+- Dec 12: `ff_opportunity_<season>.parquet` (2026 through week 14) and `contracts.parquet` were
+  added. Deleting `*_2026.parquet` refreshes ff_opportunity too; contracts needs its own delete.
 
 ### Wikipedia — done Dec 1
 - **Files:** `wiki_titles.csv` and `wiki_daily.parquet` (2,047,335 rows, 2021-07-01 to 2026-12-01).
@@ -137,14 +165,24 @@ Everything runs on Owen's desktop
   - A `--limit` run can't shrink `wiki_titles.csv`.
 - **Result:** 1,237 of 1,239 players matched, and no two players share an article. Unmatched:
   Rod Williams and Jarquez Hunter.
-- **Known gap (not fixed yet):** the pageviews API counts each exact title separately, so 16
-  renamed or late-created articles miss earlier views.
+- **Known gap (fix written Dec 12, not run yet):** the pageviews API counts each exact title
+  separately, so 16 renamed or late-created articles miss earlier views.
   - That's 292 of 34,772 player-games (0.8%).
   - Worst cases: James Cook (63 games), Brandon Powell, Nyheim Hines, Robbie Chosen, DeMario
     Douglas, Gabe Davis.
-  - Planned fix: also pull views for each article's redirects (old titles) and add them in.
-- **Refresh needed before the final run:** `collect` skips players who already have pageviews,
-  so views after Dec 1 aren't fetched. A refresh mode still has to be written.
+  - **Fix + refresh (written Dec 12): `python collect_data.py wikipedia-update`** (Owen runs it;
+    about 1-2 h, resumable). Steps: (1) every page redirecting to each article (old titles,
+    nicknames; a saved title that has since been renamed is followed to the new article) →
+    `wiki_redirects.csv`; (2) their daily views → `wiki_redirect_daily.parquet` (redirects with
+    no views at all go to `wiki_redirects_empty.csv` so they aren't asked again); (3) refresh of
+    both files from 2 days before each series' last day up to today. `labels.wiki_views` adds
+    the redirect views to the article's; redirect days past the article's last saved day are
+    dropped. A redirect listed for two players is skipped.
+  - Checked live (generic User-Agent, 2 requests): the old titles show up as redirects
+    ("James Cook (running back)", "Nyheim Hines", "Robby Anderson", "Gabriel Davis"). Brandon
+    Powell has no redirects, so his gap stays. Tested offline with a fake API.
+  - `collect` (the `wikipedia` step) still skips players who already have pageviews; use
+    `wikipedia-update` for new days.
 - **Throttling:** Wikimedia sends HTTP 429 to fast clients. `_get` honors Retry-After, and there
   is 1 s between searches.
 - **User-Agent:** it includes `CONTACT_EMAIL`, because Wikimedia asks for contact info.
@@ -212,6 +250,14 @@ Everything runs on Owen's desktop
   - Network errors: `_get` retries 6 times (waits 10 s up to 120 s). A channel that still fails
     is skipped, retried once at the end, and printed. Running the command again fills it in.
   - Player tagging runs automatically only when a crawl finishes without hitting the quota.
+  - The first crawls ran Nov 30 - Dec 4 (the most active channels' last saved Shorts are from
+    Nov 30), so the saved Shorts end there. `youtube-crawl` skips finished channels and never fetches new uploads.
+  - **`youtube-update` (added Dec 12, not run yet):** lists each channel's uploads newest first
+    back to 1 day before its last crawl (Nov 27 if none is logged), adds the new Shorts, writes
+    each channel's crawl time to `youtube_crawl_log.csv`, then re-tags. About 2,000 units
+    estimated; a quota stop saves progress, and channels updated in the last 12 h are skipped
+    on a re-run. Tested offline with a fake API (paging, deleted videos, duplicates, quota stop,
+    resume). Since then, a deleted/private video (no publish date) no longer ends a channel's listing.
   - Volume grows fast: about 6k shorts (2021, from July), 29k, 47k, 89k, 150k, then 276k (2026).
     So YouTube says little about 2021-23.
 - **Tagging:** `match_players` searches title + description against the whole league, using full
@@ -265,6 +311,12 @@ Everything runs on Owen's desktop
     missing ones are early bot threads (0-1) or a few clip posts. This covers about 3.8% of
     player-games, mostly r/buccaneers 2021-22, which had no post-game threads.
   - YouTube: Shorts naming him within 7 days.
+  - **Unfinished windows (added Dec 12):** a game whose Wikipedia 3 days or YouTube 7 days
+    weren't over when that source was collected gets no spike from that source (missing, not a
+    quiet game); tone still uses the titles collected so far. Wikipedia ends at the last saved
+    day; YouTube at the oldest time in `youtube_crawl_log.csv` (without a log: the newest saved
+    Short). After the Wednesday grab this hits week 14 (no YouTube spike; Monday's game also has
+    no Wikipedia spike unless Dec 16's views are out). On the Dec 7 data it changed 12 labels, all in week 12.
   - The overall spike is the mean of the available ones. A reaction needs at least 1.5×.
   - The first version compared Wikipedia with the 14 days before the game, which flagged 72% of
     games: every game day looked like a spike.
@@ -370,6 +422,80 @@ Everything runs on Owen's desktop
   - Q6 unchanged: same-game R² 0.50 fantasy vs 0.32 efficiency, about 0.04 for the next game.
   - Logistic regression printed "max_iter reached" warnings in some tuning trials (L1 penalty,
     saga solver, max_iter 5000). Minor; worth scaling-check or a higher max_iter before the final run.
+  - **Found Dec 12:** all three logistic-regression picks use L1 (saga), and `train_logreg` passes
+    no `random_state`, so unconverged fits differ run to run. A full re-run on the same data
+    (Dec 12, scratch) gave logistic regression all 0.442 (Dec 7: 0.445), efficiency 0.394
+    (0.387), fantasy 0.442 (0.442); the MLP matched exactly (0.475 / 0.458 / 0.453). Suggested
+    fix before the final run: `random_state=config.RANDOM_SEED` in `LogisticRegression` (not
+    applied; Owen's call).
+- **Q2 by audience (Dec 12, on the Dec 7 data; re-check after the final run):**
+  - Team subreddits count only their own players (by design), so the split is own fans vs. r/nfl
+    (both teams' fans plus neutral fans). 6% of r/nfl threads hit the 2,000-comment cap (team
+    subs 1.6%), which slightly flattens r/nfl attention in the biggest games.
+  - Own fans write 69% of mentions and are a bit harsher (net tone +0.05 vs. +0.09 on r/nfl).
+    They name players 56% more after losses (185k mentions) than after wins (119k).
+  - Regression (weeks without news; both audiences in one model, CIs clustered by player):
+    - **Attention:** +1 SD fantasy surprise raises mentions +22% (own) / +18% (r/nfl);
+      efficiency adds ~0 once fantasy is held fixed. A win cuts own-fan mentions 26%, r/nfl 12%.
+    - **Tone** (3,121 games where both have 3+ toned comments): fantasy +0.09 / +0.08,
+      efficiency +0.04 / +0.03, so the fantasy-over-efficiency gap is the same in both
+      (difference +0.004, CI −0.03 to +0.04). **A win lifts own-fan tone +0.43 vs. +0.22 on
+      r/nfl** (difference −0.21, CI −0.24 to −0.17). The idea that own fans, who watch the whole
+      game, judge on efficiency is not supported; they judge by the scoreboard.
+    - Holds on each audience's own sample (7,609 / 3,454 games): win +0.39 vs. +0.21.
+  - Among games where both have a tone: same verdict 42%, opposite verdicts 10%; tone
+    correlation 0.45, spike correlation 0.50.
+- **Label checks (Dec 12, same data):**
+  - Spike correlations: Wikipedia-Reddit 0.43, Wikipedia-YouTube 0.32, Reddit-YouTube 0.23.
+    YouTube agrees more as its volume grows (with Wikipedia: 0.24 in 2021-23, 0.39 in 2024-26).
+    Of the 4,882 games that count as a reaction, 78% spike in at least 2 sources on their own
+    (22% one, 56% two, 22% all three). Reddit vs. YouTube net tone: 0.41 (1,560 games).
+  - Reaction duration (Wikipedia, weeks without news, next game 7+ days later): favorable games
+    peak at 9.7× his usual day (day 1) and are still 1.4× on day 5; unfavorable peak at 5.6×
+    and are back to 1.06× by day 5; no-reaction games 1.9× then below usual. Given the same
+    peak and fame, interest fades faster after criticism (−0.17 log points, days 3-5), but once
+    the game is held fixed (surprise, result, prime time) the difference is gone (+0.02, CI −0.06
+    to +0.10): **how long interest lasts follows how surprising the game was, not the tone.**
+- **Q3 luck (Dec 12, same data; weeks without news, per fantasy point, CIs clustered by player):**
+  - Tone (9,009 games with 3+ toned items): +0.011 per point from his chances, +0.013 per TD
+    point above expected, **+0.037 per yard/catch point above expected**. So TD luck is credited
+    like volume (difference +0.002, CI −0.000 to +0.005), and making more of his chances earns
+    about 3× the praise per point. Holds for RB/WR/TE alone (0.012 / 0.012 / 0.039), so it isn't
+    QB interceptions.
+  - Attention (22,732 games): per 10 points +57% (chances), +50% (TD luck), +34% (yards above
+    expected). For QBs, yards above expected *lowers* attention (interceptions draw it).
+  - Figure 12 shows it per 10 fantasy points.
+- **Pay and pedigree (Dec 12, same data; game held fixed: surprise, impact, pre-game expected
+  points, result, prime time, home, fame, position):**
+  - Tone: a player paid 1 SD more (within position) gets net tone −0.043 (CI −0.055 to −0.031)
+    for the same game, about half a 1-SD fantasy surprise. **Within the same player** (311
+    players whose pay changed): −0.023 (CI −0.038 to −0.007) after a raise. First-round picks:
+    no difference (−0.013, CI −0.041 to +0.015). A big game earns a highly paid player less
+    extra praise (pay × surprise −0.015).
+  - Attention: highly paid +0.036 per SD (within player +0.021), first round +0.020; for both,
+    attention reacts less to surprises (their usual level is already high).
+- **Extra model inputs tested (Dec 12, scratch, VALIDATION only, never the test seasons;**
+  MLP with the dress rehearsal's best "all" settings, 3 seeds; scored on 2024 trained on 2021-23,
+  and on 2023 trained on 2021-22). Scripts: `feat_exp.py`, `check2023.py`, `ablate.py`,
+  `offset_exp.py` in the session scratchpad (not kept).
+  - Current "all": 0.481 (2024; seeds 0.448-0.504) / 0.479 (2023). All blocks below together:
+    0.520 / 0.518; plus "reputation" (his Reddit tone and attention in his previous 4 games):
+    0.528 / 0.534. Logistic regression +0.01 to +0.03.
+  - One block at a time, nothing clearly helps; together they do. Leaving one out of the full set:
+    **recent output** (prev4_ppr, season-to-date and last-season PPR per game, expected_ppr,
+    n_prior_games, snap share) matters most (−0.021 / −0.013), then news flags (−0.007 / −0.005)
+    and pay/draft (−0.004 / −0.006). Lines beaten is inconsistent (−0.015 / +0.006).
+  - **Hidden stats add nothing:** FTN charting (created and contested catches,
+    interception-worthy throws, QB-fault sacks, throwaways, out-of-pocket share) plus PFR broken
+    tackles: −0.001 / +0.002 when left out; on top of the efficiency group alone, +0.017 (inside
+    the seed noise). Big plays / usage (20+ and 40+ yard plays, longest play and TD, target and
+    air-yards share, WOPR) likewise. A finding for the report: the reaction doesn't follow what
+    the public can't see.
+  - Retuning the decision rule (per-class offsets picked on half the 2024 players, scored on the
+    other half): +0.030 on the current inputs, only +0.006 with the new inputs.
+  - Not applied yet (Owen's call). Suggested: recent output, news flags and pay/draft into the
+    shared context every group gets (so Q2 stays a fair comparison); leave out reputation (it
+    predicts reaction from past reaction), lines, hidden stats and offsets.
 
 ## Next steps
 1. **Reddit is done, with the 4 audit fixes applied (Dec 4, 7:42 p.m.).** Checked afterwards:
@@ -414,17 +540,42 @@ Everything runs on Owen's desktop
    - After any rule change, run `reddit-recount` and `youtube-match`.
    - Never `make --force` once Owen has labels: it picks new rows, so his labels no longer fit them
      (they're moved to `tone_check_labels_old.csv`, not deleted).
-3. **Decide the data cutoff for 2026 games.** The current data runs through Nov 30. Later games
-   need the 2026 caches deleted, Reddit 2026 re-run, and a Wikipedia refresh.
-4. **Wikipedia:** write the refresh mode and the redirect fix, and run them just before the final run.
+3. **Cutoff decided Dec 12: through 2026 week 14 (Mon Dec 14). Final data grab: Wed Dec 16**,
+   then no more data. Until then: keep tuning. Owen runs these in his own terminals:
+   ```powershell
+   Remove-Item data\raw\*_2026.parquet                  # nflverse 2026 re-downloads through week 14
+   python collect_data.py reddit --seasons 2026         # only weeks 13-14 are new (~29 games)
+   python collect_data.py wikipedia --seasons 2026      # articles for players new in weeks 13-14
+   python collect_data.py wikipedia-update              # redirect views + refresh to today (1-2 h)
+   $env:YOUTUBE_API_KEY="..."; python collect_data.py youtube-update
+   python run_pipeline.py; python make_charts.py; python build_explorer.py --site
+   ```
+   - Run Reddit first: it re-downloads the 2026 caches. After that, the Wikipedia pair and
+     YouTube can run side by side in two terminals.
+   - Arctic Shift is near real time (checked Dec 12: Thursday's r/nfl thread had comments up to
+     about 13 h before), so Monday's threads are there by Wednesday.
+   - Week 14 gets no YouTube spike (its 7 days aren't over by Wednesday), and Monday's game no
+     Wikipedia spike unless Dec 16's views are published (run the Wikipedia refresh Wednesday
+     evening). This is automatic (see "Unfinished windows").
+4. **Wikipedia:** the refresh mode and redirect fix are written (Dec 12); they run in the
+   Wednesday grab (step 3).
 5. **Final run:** `python run_pipeline.py` (full: 20 trials). Pages currently shows the **Dec 7
    trial build** (Owen asked to publish it): complete Reddit and YouTube data with the Dec 7 tone
    rules and matcher, but Wikipedia only through Dec 1 and without the redirect fix. The final
    `build_explorer.py --site` replaces it. Check the label balance, then run
    `make_charts.py` and `build_explorer.py --site`.
+   - **Dress rehearsal done Dec 12-13** (scratch, full 20 trials, with everything added Dec 12):
+     ran end to end in 49 min, all 13 figures and the explorer built, no errors. The new
+     tables matched the standalone runs exactly. Decide the logistic-regression seed first (see
+     the Dec 7 trial notes).
 6. **Commit and push:** the Dec 5 tone switch and the Dec 7 fixes were committed and pushed on
    Dec 7 together with the trial page. After the final build, commit `docs/` again.
 7. **Write the report and poster.** A QR code to the Pages URL for the poster was offered.
+8. **Additions discussed Dec 12:** Q2 by audience, the label checks, Q3 luck and pay/pedigree
+   are DONE (built overnight Dec 12-13, uncommitted until Owen reviews). Not done: pay/draft as
+   model inputs (would change the headline models; Owen's call), and r/nfl highlight posts with
+   upvotes as a 4th source (riskiest). Not worth it: Google Trends, X/Twitter, paid prop lines,
+   more tone tuning.
 
 ## Conventions
 - **Synthetic outputs are format tests only.** Never report them. Q6 and the impact model use
@@ -438,4 +589,5 @@ Everything runs on Owen's desktop
 - **Before editing `build_explorer.py`, make sure you have his latest version.** He has edited
   on the desktop.
 - **Data credits:** nflverse (nflreadpy). FTN charting data is CC-BY-SA 4.0, credit FTN Data via
-  nflverse. Tone: VADER (Hutto & Gilbert 2014, vaderSentiment, MIT license).
+  nflverse. Tone: VADER (Hutto & Gilbert 2014, vaderSentiment, MIT license). Expected points
+  from chances: ffopportunity (ffverse, via nflverse). Contracts: OverTheCap via nflverse.

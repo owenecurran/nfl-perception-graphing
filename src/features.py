@@ -328,3 +328,32 @@ def build_player_games(seasons=config.SEASONS):
     pg = pg.sort_values(["player_id", "season", "week"]).reset_index(drop=True)
     pg.to_parquet(config.PROCESSED_DIR / "player_games.parquet", index=False)
     return pg
+
+
+def add_pay_and_draft(pg):
+    """Pay and draft pedigree, for analysis.pay_and_pedigree (not a model input):
+      cap_pct      his contract's average per year as a share of the salary cap, for the
+                   contract in force that season (the latest one signed by then)
+      pay_z        cap_pct standardized within his position (a QB's 10% is ordinary, a RB's isn't)
+      draft_pick   overall pick (contracts, else rosters; the two agree on 99.8% of players);
+                   missing = undrafted or unknown
+      first_round  1 if picked in the top 32"""
+    c = nd.load_contracts().dropna(subset=["gsis_id", "year_signed", "years"])
+    c = c[c["years"] > 0]
+    active = pd.concat([
+        c[(c["year_signed"] <= s) & (c["year_signed"] + c["years"] - 1 >= s)]
+        .sort_values("year_signed").drop_duplicates("gsis_id", keep="last")
+        .assign(season=s)[["gsis_id", "season", "apy_cap_pct"]]
+        for s in sorted(pg["season"].unique())]).rename(columns={"gsis_id": "player_id",
+                                                                "apy_cap_pct": "cap_pct"})
+    pg = pg.drop(columns=["cap_pct", "pay_z", "draft_pick", "first_round"], errors="ignore")
+    pg = pg.merge(active, on=["player_id", "season"], how="left")
+    pg["pay_z"] = pg.groupby("position")["cap_pct"].transform(lambda s: (s - s.mean()) / s.std())
+    rw = nd.load_rosters_weekly(sorted(pg["season"].unique()))
+    pick = (c.dropna(subset=["draft_overall"]).drop_duplicates("gsis_id")
+            .set_index("gsis_id")["draft_overall"])
+    pick = pick.combine_first(rw.dropna(subset=["gsis_id", "draft_number"])
+                              .drop_duplicates("gsis_id").set_index("gsis_id")["draft_number"])
+    pg["draft_pick"] = pg["player_id"].map(pick)
+    pg["first_round"] = (pg["draft_pick"] <= 32).astype(int)
+    return pg

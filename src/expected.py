@@ -64,3 +64,24 @@ def add_surprise(pg):
         ["high", "low", "as_expected"], default="between")
     pg.loc[z.isna(), "surprise_group"] = "no_score"
     return pg
+
+
+def add_opportunity(pg):
+    """Splits each game's fantasy points into what his chances should have produced and what
+    he made of them (ffopportunity's in-game expected points; for analysis.q3_luck, not a model
+    input, because it is computed from the game itself):
+      chances_ppr     expected PPR from his targets, carries and pass attempts
+      td_over_ppr     TD points above what those chances predicted (4 per passing TD, 6 per
+                      rushing/receiving TD): "TD luck"
+      yards_over_ppr  everything else above expected: yards, catches, interceptions, 2-pt tries
+    Games where he had no chances stay missing."""
+    from src.nflverse_data import load_ff_opportunity
+    o = load_ff_opportunity(sorted(pg["season"].unique()))
+    o = o.assign(chances_ppr=o["total_fantasy_points_exp"],
+                 td_over_ppr=4 * o["pass_touchdown_diff"]
+                 + 6 * (o["rec_touchdown_diff"] + o["rush_touchdown_diff"]))
+    o["yards_over_ppr"] = o["total_fantasy_points_diff"] - o["td_over_ppr"]
+    cols = ["chances_ppr", "td_over_ppr", "yards_over_ppr"]
+    o = o.drop_duplicates(["player_id", "season", "week"])[["player_id", "season", "week"] + cols]
+    return pg.drop(columns=cols, errors="ignore").merge(o, on=["player_id", "season", "week"],
+                                                        how="left")

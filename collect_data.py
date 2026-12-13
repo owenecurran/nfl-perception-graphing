@@ -1,11 +1,13 @@
 """Run the perception collectors (on your own computer: they need internet access).
 
   python collect_data.py wikipedia
+  python collect_data.py wikipedia-update   # add redirect views (renamed articles), refresh to today
   python collect_data.py reddit --seasons 2025 2026
   $env:YOUTUBE_API_KEY="..."   (PowerShell; bash: export YOUTUBE_API_KEY=...)
   python collect_data.py youtube-discover
   # edit data/perception/youtube_channel_candidates.csv (keep ~100 channels), then:
   python collect_data.py youtube-crawl
+  python collect_data.py youtube-update      # new Shorts since each channel's last crawl
 
 After editing the name matcher or tone words in src/text_tools.py (no internet needed):
   python collect_data.py reddit-recount      # redo Reddit counts from the saved comments
@@ -79,8 +81,8 @@ def bystanders_by_game(seasons, by_game):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("step", choices=["wikipedia", "reddit", "reddit-recount", "youtube-discover",
-                                     "youtube-crawl", "youtube-match"])
+    ap.add_argument("step", choices=["wikipedia", "wikipedia-update", "reddit", "reddit-recount",
+                                     "youtube-discover", "youtube-crawl", "youtube-update", "youtube-match"])
     ap.add_argument("--seasons", type=int, nargs="+", default=config.SEASONS)
     ap.add_argument("--limit", type=int, default=None,
                     help="only this many players / games / channels (to test a step quickly)")
@@ -88,9 +90,13 @@ def main():
                     help="reddit only: search these teams' subreddits again for their saved games "
                          "(e.g. MIN after adding its 'Recap Thread' title) and redo those games")
     args = ap.parse_args()
-    if args.step == "wikipedia" and "your_email" in config.CONTACT_EMAIL:
+    if args.step.startswith("wikipedia") and "your_email" in config.CONTACT_EMAIL:
         raise SystemExit("Put your email in CONTACT_EMAIL in config.py first (Wikimedia asks for a contact).")
-    if args.step in ("youtube-discover", "youtube-crawl"):
+    if args.step == "wikipedia-update":       # works from the saved titles; no roster download needed
+        from src import collect_wikipedia
+        collect_wikipedia.update(limit=args.limit)
+        return
+    if args.step in ("youtube-discover", "youtube-crawl", "youtube-update"):
         key = os.environ.get("YOUTUBE_API_KEY", "").strip()
         if not key:
             raise SystemExit("Set YOUTUBE_API_KEY first. PowerShell: $env:YOUTUBE_API_KEY=\"your-key\"")
@@ -119,12 +125,18 @@ def main():
     elif args.step == "youtube-discover":
         from src import collect_youtube
         print(collect_youtube.discover_channels().head(30).to_string(index=False))
-    elif args.step == "youtube-crawl":
+    elif args.step in ("youtube-crawl", "youtube-update"):
         from src import collect_youtube
         cand = pd.read_csv(config.PERCEPTION_DIR / "youtube_channel_candidates.csv")
         keep = cand["keep"].astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y", "x"])
-        raw = collect_youtube.crawl_channels(cand.loc[keep, "channel_id"].tolist()[:args.limit])
-        collect_youtube.match_players(raw, players)
+        channels = cand.loc[keep, "channel_id"].tolist()[:args.limit]
+        if args.step == "youtube-crawl":
+            raw = collect_youtube.crawl_channels(channels)
+        else:
+            raw = collect_youtube.update_channels(channels)
+        out = collect_youtube.match_players(raw, players)
+        print(f"  youtube: {out['video_id'].nunique():,} of {len(raw):,} shorts name a player "
+              f"({out['player_id'].nunique()} players)")
     elif args.step == "youtube-match":
         from src import collect_youtube
         raw = pd.read_parquet(config.PERCEPTION_DIR / "youtube_raw_videos.parquet")

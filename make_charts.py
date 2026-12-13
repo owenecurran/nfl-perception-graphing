@@ -329,3 +329,204 @@ fig.text(0.02, -0.07, "Lines are pre-game estimates (previous 6 games, rounded t
          "were loaded. Weeks with trade, injury or off-field news are left out.", fontsize=8, color=INK_2)
 fig.tight_layout()
 finish(fig, "fig9_q1_lines")
+
+# %% Figure 10 - Q2 by audience: what moves attention and tone in his team's subreddit vs. r/nfl
+eff = load("audience_effects")
+if eff is None:                     # older run: compute it from the labeled data if it has the columns
+    from src import analysis
+    _old_out = config.OUTPUT_DIR
+    config.OUTPUT_DIR = RUN
+    split = analysis.audience_split(pd.read_parquet(LABELED))
+    config.OUTPUT_DIR = _old_out
+    eff = split[2] if split is not None else None
+if eff is None:
+    print("Figure 10 skipped: labeled data has no per-audience Reddit columns (re-run run_pipeline.py)")
+else:
+    drivers = ["fantasy surprise (+1 SD)", "efficiency impact (+1 SD)", "team won"]
+    driver_names = ["Fantasy surprise\n+1 SD", "Efficiency impact\n+1 SD", "Team won\n(vs. lost)"]
+    auds = [("Own team's subreddit", SERIES[0]), ("r/nfl", SERIES[1])]
+    panels = [("spike", "Reddit attention", "Change in mentions vs. his previous 4 games",
+               lambda v: np.expm1(v), lambda v: f"{v:+.0%}"),
+              ("tone", "Reddit tone", "Change in net tone (scale -1 to +1)",
+               lambda v: v, lambda v: f"{v:+.2f}")]
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    h = 0.34
+    for ax, (outcome, title, xlabel, tf, fmt) in zip(axes, panels):
+        e = eff[(eff["outcome"] == outcome) & eff["driver"].isin(drivers)
+                & eff["audience"].isin([a for a, _ in auds])].set_index(["audience", "driver"])
+        span = tf(e[["ci_low", "ci_high"]].to_numpy())
+        pad = 0.03 * (span.max() - min(span.min(), 0))
+        for i, drv in enumerate(drivers):
+            y0 = len(drivers) - 1 - i                         # first driver on top
+            for j, (aud, color) in enumerate(auds):
+                y = y0 + (h / 2 + 0.02) * (1 if j == 0 else -1)
+                r = e.loc[(aud, drv)]
+                v, lo, hi = tf(r["estimate"]), tf(r["ci_low"]), tf(r["ci_high"])
+                rounded_bar(ax, y, v, h, color, horizontal=True)
+                ax.plot([lo, hi], [y, y], color=INK, lw=1.2, solid_capstyle="round")
+                ax.text(hi + pad if v >= 0 else lo - pad, y, fmt(v), va="center",
+                        ha="left" if v >= 0 else "right", fontsize=8.5, color=INK)
+        ax.axvline(0, color=AXIS, lw=1)
+        lo_all, hi_all = min(span.min(), 0), max(span.max(), 0)
+        ax.set_xlim(lo_all - 0.22 * (hi_all - lo_all) * (lo_all < 0), hi_all + 0.22 * (hi_all - lo_all))
+        ax.set_yticks(range(len(drivers)), driver_names[::-1])
+        ax.set_ylim(-0.6, len(drivers) - 0.4)
+        ax.grid(axis="y", visible=False)
+        if outcome == "spike":
+            ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, fontsize=11)
+    for aud, color in auds:
+        axes[0].barh(0, 0, color=color, label=aud)            # legend handles
+    fig.legend(loc="upper right", ncols=2, fontsize=9, bbox_to_anchor=(0.99, 1.0))
+    fig.suptitle("Q2 by audience: own fans vs. r/nfl", x=0.02, ha="left",
+                 fontweight="semibold", fontsize=12)
+    n_tone = int(eff.loc[eff["outcome"] == "tone", "player_games"].iloc[0])
+    fig.text(0.02, -0.06, "Each bar holds the other two fixed (plus prime time, home, baseline views, position). "
+             "Weeks without news. Lines: 95% CIs clustered by player.\n"
+             f"Tone: the {n_tone:,} games where both audiences have 3+ toned comments. Team subreddits "
+             "count only their own players; r/nfl mixes both teams' fans with neutral fans.",
+             fontsize=8, color=INK_2)
+    fig.tight_layout()
+    finish(fig, "fig10_q2_audiences")
+
+# %% Figure 11 - how long a reaction lasts: Wikipedia views day by day around game day
+dur, dur_test = load("reaction_duration"), load("reaction_duration_test")
+if dur is None and not USE_SYNTHETIC and (config.PERCEPTION_DIR / "wiki_daily.parquet").exists():
+    from src import analysis
+    _old_out = config.OUTPUT_DIR
+    config.OUTPUT_DIR = RUN
+    from src.labels import wiki_views
+    dur, dur_test = analysis.reaction_duration(pd.read_parquet(LABELED), wiki_views())
+    config.OUTPUT_DIR = _old_out
+if dur is None:
+    print("Figure 11 skipped: no reaction_duration.csv (needs real Wikipedia data)")
+else:
+    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    styles = [("no reaction", NONE, "No reaction"), ("unfavorable", UNFAV, "Unfavorable"),
+              ("favorable", FAV, "Favorable")]
+    for key, color, name in styles:
+        c = dur[dur["reaction"] == key].sort_values("day")
+        n = int(c.loc[c["day"] == 0, "player_games"].iloc[0])
+        ax.plot(c["day"], c["views_vs_usual"], color=color, lw=2, label=f"{name} ({n:,} games)")
+        ax.plot(c["day"], c["views_vs_usual"], "o", ms=6, color=color, mec="white", mew=1.5)
+        last = c.iloc[-1]
+        ax.annotate(f"{last['views_vs_usual']:.1f}×", (last["day"], last["views_vs_usual"]),
+                    xytext=(8, 0), textcoords="offset points", va="center", fontsize=8.5, color=INK)
+    ax.axhline(1, color=INK_2, lw=1, ls=(0, (4, 3)))
+    ax.text(dur["day"].min(), 1.04, "his usual day", fontsize=8, color=INK_2, va="bottom")
+    ax.axvline(0, color=AXIS, lw=1)
+    ax.set_yscale("log")
+    ax.set_yticks([0.5, 1, 2, 5, 10], ["0.5×", "1×", "2×", "5×", "10×"])
+    ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.set_xticks(sorted(dur["day"].unique()))
+    ax.set_xlim(dur["day"].min() - 0.3, dur["day"].max() + 0.8)
+    ax.set_xlabel("Days from game day")
+    ax.set_ylabel("Wikipedia views vs. his usual day")
+    ax.set_title("Wikipedia views around game day, by reaction")
+    ax.legend(loc="upper right", fontsize=8.5)
+    note = ("Weeks without news; only games with his next game 7+ days later. Usual = median daily views "
+            "over the 14 days before. Geometric means.")
+    if dur_test is not None:
+        t = dur_test.iloc[-1]
+        note += (f"\nDays 3-5, same peak, holding the game fixed: unfavorable minus favorable "
+                 f"{t['unfavorable_minus_favorable']:+.2f} log points [{t['ci_low']:.2f}, {t['ci_high']:.2f}].")
+    ax.text(0, -0.2, note, transform=ax.transAxes, fontsize=8, color=INK_2, va="top")
+    finish(fig, "fig11_reaction_duration")
+
+# %% Figure 12 - Q3 luck: is a fantasy point from TD luck rewarded like one from his chances?
+luck = load("q3_luck")
+if luck is None and "chances_ppr" in pd.read_parquet(LABELED, columns=None).columns:
+    from src import analysis
+    _old_out = config.OUTPUT_DIR
+    config.OUTPUT_DIR = RUN
+    luck = analysis.q3_luck(pd.read_parquet(LABELED))
+    config.OUTPUT_DIR = _old_out
+if luck is None:
+    print("Figure 12 skipped: labeled data has no expected-points columns (re-run run_pipeline.py)")
+else:
+    parts = ["from his chances", "TDs above expected", "yards and catches above expected"]
+    part_names = ["Points from\nhis chances", "TD points above\nexpected (TD luck)",
+                  "Yards and catches\nabove expected"]
+    panels = [("spike", "Attention", "Change in attention per 10 fantasy points",
+               lambda v: np.expm1(10 * v), lambda v: f"{v:+.0%}"),
+              ("tone", "Tone", "Change in net tone per 10 fantasy points",
+               lambda v: 10 * v, lambda v: f"{v:+.2f}")]
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6))
+    for ax, (outcome, title, xlabel, tf, fmt) in zip(axes, panels):
+        e = luck[(luck["outcome"] == outcome) & (luck["positions"] == "all positions")].set_index("part")
+        span = tf(e.loc[parts, ["ci_low", "ci_high"]].to_numpy())
+        pad = 0.03 * span.max()
+        for i, p in enumerate(parts):
+            y = len(parts) - 1 - i
+            v, lo, hi = (tf(e.loc[p, k]) for k in ("per_point", "ci_low", "ci_high"))
+            rounded_bar(ax, y, v, 0.5, SERIES[0], horizontal=True)
+            ax.plot([lo, hi], [y, y], color=INK, lw=1.2, solid_capstyle="round")
+            ax.text(hi + pad, y, fmt(v), va="center", ha="left", fontsize=8.5, color=INK)
+        ax.axvline(0, color=AXIS, lw=1)
+        ax.set_xlim(0, span.max() * 1.25)
+        ax.set_yticks(range(len(parts)), part_names[::-1])
+        ax.set_ylim(-0.6, len(parts) - 0.4)
+        ax.grid(axis="y", visible=False)
+        if outcome == "spike":
+            ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, fontsize=11)
+    fig.suptitle("Q3: fantasy points split by where they came from", x=0.02, ha="left",
+                 fontweight="semibold", fontsize=12)
+    n_s = int(luck.loc[(luck["outcome"] == "spike") & (luck["positions"] == "all positions"), "player_games"].iloc[0])
+    n_t = int(luck.loc[(luck["outcome"] == "tone") & (luck["positions"] == "all positions"), "player_games"].iloc[0])
+    fig.text(0.02, -0.08, "Expected points from his chances: ffopportunity (ffverse, via nflverse). Each bar holds the "
+             "other parts, pre-game expected points, result, prime time,\nhome, baseline views and position fixed. "
+             f"Weeks without news. Lines: 95% CIs clustered by player. Attention: {n_s:,} games; "
+             f"tone: {n_t:,} games with 3+ toned items.", fontsize=8, color=INK_2)
+    fig.tight_layout()
+    finish(fig, "fig12_q3_luck")
+
+# %% Figure 13 - pay and pedigree: is a highly paid or first-round player judged differently?
+pay = load("pay_pedigree")
+if pay is None and "pay_z" in pd.read_parquet(LABELED).columns:
+    from src import analysis
+    _old_out = config.OUTPUT_DIR
+    config.OUTPUT_DIR = RUN
+    pay = analysis.pay_and_pedigree(pd.read_parquet(LABELED))
+    config.OUTPUT_DIR = _old_out
+if pay is None:
+    print("Figure 13 skipped: labeled data has no pay columns (re-run run_pipeline.py)")
+else:
+    rows = [("across players", "pay +1 SD", "Paid 1 SD more\n(vs. other players)"),
+            ("within player", "pay +1 SD", "Paid 1 SD more\n(same player, after a raise)"),
+            ("across players", "first-round pick", "First-round pick")]
+    panels = [("spike", "Attention", "Change in attention", lambda v: np.expm1(v), lambda v: f"{v:+.1%}"),
+              ("tone", "Tone", "Change in net tone (scale -1 to +1)", lambda v: v, lambda v: f"{v:+.3f}")]
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6))
+    for ax, (outcome, title, xlabel, tf, fmt) in zip(axes, panels):
+        e = pay[pay["outcome"] == outcome].set_index(["version", "term"])
+        vals = [[tf(e.loc[(v, t), k]) for k in ("estimate", "ci_low", "ci_high")] for v, t, _ in rows]
+        lo_all, hi_all = min(min(x[1] for x in vals), 0), max(max(x[2] for x in vals), 0)
+        pad = 0.03 * (hi_all - lo_all)
+        for i, (v, lo, hi) in enumerate(vals):
+            y = len(rows) - 1 - i
+            rounded_bar(ax, y, v, 0.5, SERIES[0], horizontal=True)
+            ax.plot([lo, hi], [y, y], color=INK, lw=1.2, solid_capstyle="round")
+            ax.text(hi + pad if v >= 0 else lo - pad, y, fmt(v), va="center",
+                    ha="left" if v >= 0 else "right", fontsize=8.5, color=INK)
+        ax.axvline(0, color=AXIS, lw=1)
+        ax.set_xlim(lo_all - 0.3 * (hi_all - lo_all) * (lo_all < 0), hi_all + 0.3 * (hi_all - lo_all))
+        ax.set_yticks(range(len(rows)), [r[2] for r in rows][::-1])
+        ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.grid(axis="y", visible=False)
+        if outcome == "spike":
+            ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, fontsize=11)
+    fig.suptitle("Pay and draft pedigree, for the same game", x=0.02, ha="left",
+                 fontweight="semibold", fontsize=12)
+    t = pay[(pay["outcome"] == "tone") & (pay["version"] == "within player")].iloc[0]
+    fig.text(0.02, -0.08, "Pay: contract's yearly average as a share of the cap, standardized within position "
+             "(OverTheCap via nflverse). Holding fixed: fantasy surprise, efficiency impact,\npre-game "
+             "expected points, result, prime time, home, his usual Wikipedia views, position. Weeks without "
+             f"news. Lines: 95% CIs clustered by player. Same player: {int(t['players'])} players whose pay changed.",
+             fontsize=8, color=INK_2)
+    fig.tight_layout()
+    finish(fig, "fig13_pay_pedigree")

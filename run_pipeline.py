@@ -5,7 +5,7 @@
 
 Stages: nflverse features -> surprise scores -> news flags -> impact score (+ Q6)
         -> prop lines (over/under) -> perception spikes/tone -> labels + evidence
-        -> models (Q1-Q2) -> analyses (Q1 lines, Q3-Q5)
+        -> models (Q1-Q2) -> analyses (Q1 lines, Q3-Q5, Q2 by audience, label checks)
 """
 import argparse
 import warnings
@@ -37,6 +37,8 @@ def main():
 
     print("2/6 Expected points and surprise scores ...")
     pg = expected.add_surprise(pg)
+    pg = expected.add_opportunity(pg)       # in-game expected points from his chances (Q3 luck)
+    pg = features.add_pay_and_draft(pg)     # contract share of the cap, draft pick (analysis only)
 
     print("3/6 News flags and snap limits ...")
     pg = flags.add_flags(pg, config.SEASONS)
@@ -58,10 +60,24 @@ def main():
     train.run(pg, n_trials=args.trials)
     print(analysis.q1_lines_vs_reaction(pg)[0].round(3).to_string(index=False))
     print(analysis.q3_disagreement(pg).to_string(index=False))
+    luck = analysis.q3_luck(pg)
+    if luck is not None:
+        print(luck[luck["positions"] == "all positions"].round(4).to_string(index=False))
     q4, _ = analysis.q4_asymmetry(pg)
     print(q4.to_string(index=False))
     within, _ = analysis.q5_snap_limits(pg)
     print(within.round(3).to_string())
+    split = analysis.audience_split(pg)
+    if split is not None:
+        eff = split[2]
+        print(eff[eff["driver"] != "fantasy minus efficiency"].round(3).to_string(index=False))
+    pay = analysis.pay_and_pedigree(pg)
+    if pay is not None:
+        print(pay.round(3).to_string(index=False))
+    print(analysis.source_agreement(pg).round(3).to_string(index=False))
+    wiki = None if args.synthetic else labels.wiki_views()
+    if wiki is not None:
+        print(analysis.reaction_duration(pg, wiki)[1].round(3).to_string(index=False))
     print(f"Done. Tables are in {config.OUTPUT_DIR}")
 
 

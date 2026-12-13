@@ -101,8 +101,8 @@ def _iso_seconds(duration):
     return d * 86400 + h * 3600 + mi * 60 + s
 
 
-def crawl_channel(channel_id):
-    """All uploads since START that are <= 180 s long."""
+def crawl_channel(channel_id, since=START):
+    """All uploads published since `since` (default START) that are <= 180 s long."""
     ch = _get("channels", part="contentDetails", id=channel_id)
     if not ch.get("items"):
         return pd.DataFrame()
@@ -111,15 +111,13 @@ def crawl_channel(channel_id):
     while True:
         res = _get("playlistItems", part="contentDetails", playlistId=uploads,
                    maxResults=50, pageToken=token or "")
-        items = res.get("items", [])
-        for it in items:
-            published = pd.to_datetime(it["contentDetails"].get("videoPublishedAt", "1970-01-01"), utc=True)
-            if published >= START:
-                ids.append(it["contentDetails"]["videoId"])
+        # a deleted or private video has no publish date: skip it, and don't let it end the listing
+        dated = [(it["contentDetails"]["videoId"], pd.to_datetime(it["contentDetails"]["videoPublishedAt"], utc=True))
+                 for it in res.get("items", []) if it["contentDetails"].get("videoPublishedAt")]
+        ids += [vid for vid, published in dated if published >= since]
         token = res.get("nextPageToken")
-        oldest = min((pd.to_datetime(it["contentDetails"].get("videoPublishedAt", "1970-01-01"), utc=True)
-                      for it in items), default=START)
-        if not token or oldest < START:          # uploads come newest first
+        oldest = min((published for _, published in dated), default=since)
+        if not token or oldest < since:          # uploads come newest first
             break
     rows = []
     for i in range(0, len(ids), 50):
@@ -173,6 +171,91 @@ def crawl_channels(channel_ids):
     if failed:
         print(f"  {len(failed)} channel(s) still not crawled: {', '.join(failed)}. "
               "Run the same command again later; finished channels are skipped.")
+    return raw
+
+
+LOG_COLS = ["channel_id", "crawled_at"]
+# Every channel's first crawl ran between Nov 30 and Dec 4, 2026 (the most active channels' last
+# saved uploads are from Nov 30), so an update of a channel with no crawl time logged starts here.
+UPDATE_FROM = pd.Timestamp("2026-11-27", tz="UTC")
+
+
+def update_channels(channel_ids, fresh_hours=12):
+    """Add the Shorts each channel uploaded since it was last crawled (`youtube-update`).
+    Each channel's crawl time is kept in youtube_crawl_log.csv; labels.py takes the oldest as
+    the end of the YouTube data, so a game whose 7-day window isn't fully collected gets no
+    YouTube spike (instead of a falsely quiet one). Lists uploads newest first back to one day
+    before the last crawl (UPDATE_FROM if none is logged), so it costs a few units per channel.
+    A channel updated in the last `fresh_hours` is skipped: a run stopped by the daily quota
+    picks up where it left off. Progress is saved every 20 channels and when the run stops."""
+    raw_path = config.PERCEPTION_DIR / "youtube_raw_videos.parquet"
+    log_path = config.PERCEPTION_DIR / "youtube_crawl_log.csv"
+    raw = pd.read_parquet(raw_path)
+    log = {}
+    if log_path.exists():
+        saved = pd.read_csv(log_path)
+        log = dict(zip(saved["channel_id"], pd.to_datetime(saved["crawled_at"], utc=True)))
+    now = pd.Timestamp.now(tz="UTC")
+    todo = [c for c in channel_ids if not (c in log and now - log[c] < pd.Timedelta(hours=fresh_hours))]
+    if len(todo) < len(channel_ids):
+        print(f"  youtube: {len(channel_ids) - len(todo)} channel(s) already updated in the last "
+              f"{fresh_hours} h, skipping them")
+    known = set(raw["video_id"])
+    pending, pending_log = [], {}
+    n_new = n_done = 0
+
+    def flush():
+        nonlocal raw, pending
+        if pending:
+            raw = pd.concat([raw, *pending], ignore_index=True)
+            raw.to_parquet(raw_path, index=False)
+            pending = []
+        if pending_log:
+            log.update(pending_log)
+            pending_log.clear()
+            pd.DataFrame(sorted(log.items()), columns=LOG_COLS).assign(
+                crawled_at=lambda d: d["crawled_at"].map(lambda t: t.isoformat())
+            ).to_csv(log_path, index=False)
+
+    failed = []
+    try:
+        for rnd in (1, 2):
+            for ch in todo:
+                started = pd.Timestamp.now(tz="UTC")
+                since = log[ch] - pd.Timedelta(days=1) if ch in log else UPDATE_FROM
+                try:
+                    videos = crawl_channel(ch, since)
+                except requests.RequestException as e:
+                    failed.append(ch)
+                    print(f"    skipped channel {ch} ({type(e).__name__}); "
+                          + ("will retry it at the end" if rnd == 1 else "run the same command again later"))
+                    continue
+                if len(videos):
+                    videos = videos[~videos["video_id"].isin(known)]
+                    known |= set(videos["video_id"])
+                    if len(videos):
+                        pending.append(videos)
+                        n_new += len(videos)
+                pending_log[ch] = started
+                n_done += 1
+                if n_done % 20 == 0:
+                    flush()
+                    print(f"  youtube: updated {n_done} of {len(todo)} channels, {n_new:,} new shorts "
+                          f"(~{UNITS_USED['other']:,} of 10,000 daily units used this run)")
+            if not failed or rnd == 2:
+                break
+            flush()
+            todo, failed = failed, []
+            print(f"  retrying {len(todo)} skipped channel(s) in 60 s ...")
+            time.sleep(60)
+    finally:
+        flush()                                   # also when the quota runs out (SystemExit)
+    print(f"  youtube: updated {n_done} channels, {n_new:,} new shorts, {len(raw):,} in total")
+    if failed:
+        print(f"  {len(failed)} channel(s) still not updated: {', '.join(failed)}. "
+              "Run the same command again later; updated channels are skipped.")
+    if log:
+        print(f"  youtube: every logged channel is complete through {min(log.values()):%Y-%m-%d %H:%M} UTC")
     return raw
 
 

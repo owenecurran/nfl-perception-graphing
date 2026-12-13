@@ -2,10 +2,19 @@
 
 Q3  disagreement games: "lucky" (fantasy far above expected, below-average efficiency) vs.
     "unlucky" (fantasy far below expected, above-average efficiency) -> how were they perceived?
+    q3_luck: per fantasy point, is TD luck rewarded like points from his chances?
 Q4  are spikes bigger after unexpectedly high or unexpectedly low games? Beat-vs-miss regression
     on weeks with no news flags, with standard errors clustered by player.
 Q5  planned snap-count limits: does criticism follow lower totals even when per-snap
     efficiency holds up? Within-player and matched comparisons.
+Q2 by audience (audience_split): his own team's subreddit vs. r/nfl. Does each audience's
+    attention and tone follow fantasy surprise, efficiency impact, or the team's result?
+pay_and_pedigree: are highly paid or first-round players judged differently for the same game?
+Label checks (for the report):
+    source_agreement    do the Wikipedia, Reddit and YouTube spikes (and Reddit vs. YouTube
+                        tone) rise and fall together?
+    reaction_duration   Wikipedia views day by day after favorable, unfavorable and
+                        no-reaction games: does criticism linger longer than praise?
 """
 import numpy as np
 import pandas as pd
@@ -31,6 +40,50 @@ def q3_disagreement(df):
         mean_spike=("spike", "mean"), mean_net_tone=("net_tone", "mean"),
         mean_critical_share=("critical_share", "mean")).reset_index()
     out.to_csv(config.OUTPUT_DIR / "q3_disagreement.csv", index=False)
+    return out
+
+
+LUCK_PARTS = {"chances_ppr": "from his chances", "td_over_ppr": "TDs above expected",
+              "yards_over_ppr": "yards and catches above expected"}
+
+
+def q3_luck(df):
+    """Q3 with a second luck measure: per fantasy point, does the public reward points from his
+    chances (volume), TDs above what those chances predicted (TD luck) and yards/catches above
+    expected (making more of his chances) the same? Uses expected.add_opportunity.
+
+    Outcomes: the combined spike (all player-games) and net tone (3+ toned items). Per point,
+    holding the other parts, the pre-game expected PPR (so 'from his chances' means more chances
+    than expected), the result, prime time, home, baseline views and position fixed. Weeks
+    without news; CIs clustered by player. Run for all positions and for QB / RB-WR-TE (a QB's
+    'yards above expected' includes interceptions). Saves q3_luck.csv."""
+    if "chances_ppr" not in df:
+        print("  Q3 luck skipped: no expected-points columns")
+        return None
+    parts = list(LUCK_PARTS)
+    base = df[(df["news_flag"] == 0)].dropna(
+        subset=parts + ["expected_ppr", "log_baseline_views", "team_win", "prime_time", "is_home"])
+    rows = []
+    for outcome, sample in (("spike", base.dropna(subset=["spike"])),
+                            ("tone", base[base["n_toned"] >= config.MIN_TONED_ITEMS])):
+        y = "spike" if outcome == "spike" else "net_tone"
+        for group, s in (("all positions", sample), ("QB", sample[sample["position"] == "QB"]),
+                         ("RB/WR/TE", sample[sample["position"] != "QB"])):
+            pos = " + C(position)" if group != "QB" else ""
+            fit = smf.ols(f"{y} ~ " + " + ".join(parts) + " + expected_ppr + team_win + prime_time"
+                          " + is_home + log_baseline_views" + pos, data=s).fit(
+                cov_type="cluster", cov_kwds={"groups": s["player_id"]})
+            tests = [(LUCK_PARTS[p], p) for p in parts] + [
+                ("TD luck minus chances", "td_over_ppr - chances_ppr"),
+                ("yards above expected minus TD luck", "yards_over_ppr - td_over_ppr")]
+            for name, expr in tests:
+                t = fit.t_test(expr + " = 0")
+                lo, hi = t.conf_int()[0]
+                rows.append({"outcome": outcome, "positions": group, "part": name,
+                             "per_point": float(t.effect[0]), "ci_low": lo, "ci_high": hi,
+                             "p_value": float(t.pvalue), "player_games": int(fit.nobs)})
+    out = pd.DataFrame(rows)
+    out.to_csv(config.OUTPUT_DIR / "q3_luck.csv", index=False)
     return out
 
 
@@ -120,3 +173,221 @@ def q1_lines_vs_reaction(df):
     by_stat = b.groupby(["stat", "biggest_direction"]).agg(**shares).reset_index()
     by_stat.to_csv(config.OUTPUT_DIR / "q1_biggest_swing.csv", index=False)
     return by_net, by_stat
+
+
+AUDIENCES = {"own_sub": "Own team's subreddit", "rnfl": "r/nfl"}
+DRIVERS = {"surprise_z": "fantasy surprise (+1 SD)", "impact_z": "efficiency impact (+1 SD)",
+           "team_win": "team won"}
+
+
+def _verdict(tone):
+    return pd.Series(np.select([tone > config.TONE_MARGIN, tone < -config.TONE_MARGIN],
+                               ["favorable", "unfavorable"], "mixed"), index=tone.index)
+
+
+def audience_split(df):
+    """Q2 by audience: his own team's subreddit (own fans) vs. r/nfl (both teams' fans and
+    neutral fans), using the label's Reddit counts split by where the comment was posted.
+    Only games where both threads were there (the label's coverage rule).
+
+    audience_summary.csv    pooled counts and net tone per audience, overall and by result
+    audience_agreement.csv  verdict in each audience (+/-0.2 net tone), games where both have
+                            3+ toned comments
+    audience_effects.csv    each audience's Reddit spike and net tone regressed on fantasy
+                            surprise, efficiency impact and the result together (plus prime
+                            time, home, baseline views, position), weeks without news. Both
+                            audiences in one model with an audience interaction, standard
+                            errors clustered by player, so the r/nfl - own differences get CIs.
+                            Tone uses games where BOTH audiences have 3+ toned comments, so
+                            the two are compared on the same games."""
+    if "own_sub_mentions" not in df:
+        print("  audience split skipped: no per-audience Reddit columns")
+        return None
+    d = df[df["own_sub_mentions"].notna()].copy()
+    for a in AUDIENCES:
+        toned = d[f"{a}_critical"] + d[f"{a}_positive"]
+        d[f"{a}_tone"] = ((d[f"{a}_positive"] - d[f"{a}_critical"]) / toned).where(
+            toned >= config.MIN_TONED_ITEMS)
+
+    rows = []
+    total = sum(d[f"{a}_mentions"].sum() for a in AUDIENCES)
+    for result, g in (("all games", d), ("team won", d[d["team_win"] == 1]),
+                      ("team lost or tied", d[d["team_win"] == 0])):
+        for a, name in AUDIENCES.items():
+            m, c, p = (g[f"{a}_{k}"].sum() for k in ("mentions", "critical", "positive"))
+            rows.append({"result": result, "audience": name, "player_games": len(g),
+                         "mentions": m, "critical": c, "positive": p,
+                         "share_of_all_mentions": m / total if result == "all games" else np.nan,
+                         "critical_per_mention": c / m, "positive_per_mention": p / m,
+                         "net_tone": (p - c) / (p + c),
+                         "games_with_tone": int(g[f"{a}_tone"].notna().sum())})
+    summary = pd.DataFrame(rows)
+    summary.to_csv(config.OUTPUT_DIR / "audience_summary.csv", index=False)
+
+    both = d.dropna(subset=["own_sub_tone", "rnfl_tone"])
+    agree = pd.crosstab(_verdict(both["own_sub_tone"]).rename("own team's subreddit"),
+                        _verdict(both["rnfl_tone"]).rename("r/nfl"))
+    agree.to_csv(config.OUTPUT_DIR / "audience_agreement.csv")
+
+    ctrl = ["prime_time", "is_home", "log_baseline_views"]
+    base = d[d["news_flag"] == 0].dropna(subset=list(DRIVERS) + ctrl)
+    formula = ("y ~ (" + " + ".join(DRIVERS) + " + " + " + ".join(ctrl)
+               + " + C(position)) * rnfl")
+    rows = []
+    for outcome, sample in (("spike", base), ("tone", base.dropna(subset=["own_sub_tone", "rnfl_tone"]))):
+        long = pd.concat([sample.assign(y=sample[f"{a}_{outcome}"], rnfl=int(a == "rnfl"))
+                          for a in AUDIENCES]).dropna(subset=["y"])
+        fit = smf.ols(formula, data=long).fit(cov_type="cluster",
+                                              cov_kwds={"groups": long["player_id"]})
+        tests = []
+        for v, name in DRIVERS.items():
+            tests += [("Own team's subreddit", name, v), ("r/nfl", name, f"{v} + {v}:rnfl"),
+                      ("r/nfl minus own", name, f"{v}:rnfl")]
+        tests += [("Own team's subreddit", "fantasy minus efficiency", "surprise_z - impact_z"),
+                  ("r/nfl", "fantasy minus efficiency",
+                   "surprise_z + surprise_z:rnfl - impact_z - impact_z:rnfl"),
+                  ("r/nfl minus own", "fantasy minus efficiency", "surprise_z:rnfl - impact_z:rnfl")]
+        for audience, driver, expr in tests:
+            t = fit.t_test(expr + " = 0")
+            lo, hi = t.conf_int()[0]
+            rows.append({"outcome": outcome, "audience": audience, "driver": driver,
+                         "estimate": float(t.effect[0]), "ci_low": lo, "ci_high": hi,
+                         "p_value": float(t.pvalue), "player_games": len(sample)})
+    effects = pd.DataFrame(rows)
+    effects.to_csv(config.OUTPUT_DIR / "audience_effects.csv", index=False)
+    return summary, agree, effects
+
+
+def pay_and_pedigree(df):
+    """Are highly paid or first-round players judged differently for the same game?
+    (features.add_pay_and_draft). Outcomes: the combined spike and net tone (3+ toned items).
+    The game is held fixed: fantasy surprise, efficiency impact, pre-game expected points,
+    result, prime time, home, his usual Wikipedia views (fame) and position. Weeks without news;
+    CIs clustered by player. Three versions:
+      across players   pay (+1 SD within position) and first-round pick
+      slopes           ... plus pay x surprise and first round x surprise: does a big game earn
+                       a highly paid player less extra praise?
+      within player    player fixed effects, players whose pay changed: the same player before
+                       and after a new contract (first round is constant within a player)
+    Saves pay_pedigree.csv."""
+    if "pay_z" not in df:
+        print("  pay and pedigree skipped: no pay columns")
+        return None
+    ctl = (" + surprise_z + impact_z + expected_ppr + team_win + prime_time + is_home"
+           " + log_baseline_views")
+    base = df[df["news_flag"] == 0].dropna(subset=["pay_z", "surprise_z", "impact_z",
+                                                   "expected_ppr", "log_baseline_views"])
+    names = {"pay_z": "pay +1 SD", "first_round": "first-round pick",
+             "pay_z:surprise_z": "pay +1 SD x fantasy surprise",
+             "surprise_z:first_round": "first-round pick x fantasy surprise"}
+    rows = []
+    for outcome, sample in (("spike", base.dropna(subset=["spike"])),
+                            ("tone", base[base["n_toned"] >= config.MIN_TONED_ITEMS])):
+        y = "spike" if outcome == "spike" else "net_tone"
+        changed = sample[sample.groupby("player_id")["cap_pct"].transform("nunique") > 1]
+        for version, formula, data in (
+                ("across players", f"{y} ~ pay_z + first_round" + ctl + " + C(position)", sample),
+                ("slopes", f"{y} ~ pay_z + first_round + pay_z:surprise_z + surprise_z:first_round"
+                 + ctl + " + C(position)", sample),
+                ("within player", f"{y} ~ pay_z" + ctl + " + C(player_id)", changed)):
+            fit = smf.ols(formula, data=data).fit(cov_type="cluster",
+                                                  cov_kwds={"groups": data["player_id"]})
+            ci = fit.conf_int()
+            for term in [t for t in names if t in fit.params.index]:
+                rows.append({"outcome": outcome, "version": version, "term": names[term],
+                             "estimate": fit.params[term], "ci_low": ci.loc[term, 0],
+                             "ci_high": ci.loc[term, 1], "p_value": fit.pvalues[term],
+                             "player_games": int(fit.nobs), "players": data["player_id"].nunique()})
+    out = pd.DataFrame(rows)
+    out.to_csv(config.OUTPUT_DIR / "pay_pedigree.csv", index=False)
+    return out
+
+
+SPIKES = {"wiki_spike": "Wikipedia", "reddit_spike": "Reddit", "yt_spike": "YouTube"}
+
+
+def source_agreement(df):
+    """Do the three attention sources agree? Saves source_agreement.csv:
+    - spike correlations for each pair of sources (Pearson and Spearman), all seasons and split
+      2021-23 / 2024-26 (YouTube Shorts were sparse early on),
+    - among games that count as a reaction (combined spike >= 1.5x): the share where 1, 2 or 3
+      sources were at 1.5x or more on their own,
+    - Reddit vs. YouTube net tone, games where each has 3+ toned items."""
+    d = df.assign(era=np.where(df["season"] <= 2023, "2021-23", "2024-26"))
+    rows = []
+    for era, g in [("all seasons", d)] + list(d.groupby("era")):
+        for i, a in enumerate(SPIKES):
+            for b in list(SPIKES)[i + 1:]:
+                p = g[[a, b]].dropna()
+                for method in ("pearson", "spearman"):
+                    rows.append({"measure": f"spike correlation ({method})", "seasons": era,
+                                 "what": f"{SPIKES[a]} vs. {SPIKES[b]}",
+                                 "value": p[a].corr(p[b], method=method), "player_games": len(p)})
+    reacted = d[d["spike"] >= config.SPIKE_THRESHOLD]
+    n_up = (reacted[list(SPIKES)] >= config.SPIKE_THRESHOLD).sum(axis=1)
+    for k in (1, 2, 3):
+        rows.append({"measure": "reacted games: sources at 1.5x+ on their own", "seasons": "all seasons",
+                     "what": f"{k} of 3", "value": (n_up == k).mean(), "player_games": len(reacted)})
+    if {"reddit_critical", "yt_critical"} <= set(d.columns):     # not in synthetic runs
+        tone = {}
+        for src in ("reddit", "yt"):
+            toned = d[f"{src}_critical"] + d[f"{src}_positive"]
+            tone[src] = ((d[f"{src}_positive"] - d[f"{src}_critical"]) / toned).where(
+                toned >= config.MIN_TONED_ITEMS)
+        both = pd.DataFrame(tone).dropna()
+        rows.append({"measure": "tone correlation (pearson)", "seasons": "all seasons",
+                     "what": "Reddit vs. YouTube net tone", "value": both["reddit"].corr(both["yt"]),
+                     "player_games": len(both)})
+    out = pd.DataFrame(rows)
+    out.to_csv(config.OUTPUT_DIR / "source_agreement.csv", index=False)
+    return out
+
+
+def reaction_duration(df, wiki, days=range(-3, 7)):
+    """Wikipedia views day by day around game day, relative to his usual views (the median
+    over the 14 days before kickoff, as in log_baseline_views), by label. Weeks without news,
+    labeled games, and only games where his next game is 7+ days later (so the next game's
+    bump stays out of the window).
+
+    reaction_duration.csv       geometric mean of views / usual for each label and day
+    reaction_duration_test.csv  favorable vs. unfavorable games: mean log views over days 3-5
+                                given the peak (max over days 0-2), clustered by player; once
+                                with fame and position only, once also holding the game fixed
+                                (fantasy surprise, result, prime time)."""
+    d = df.sort_values(["player_id", "game_date"])
+    d = d.assign(days_to_next=(d.groupby("player_id")["game_date"].shift(-1) - d["game_date"]).dt.days)
+    g = d[(d["news_flag"] == 0) & d["label"].notna() & d["log_baseline_views"].notna()
+          & (d["days_to_next"] >= 7)]
+    w = wiki.assign(date=pd.to_datetime(wiki["date"]))
+    long = pd.concat([g[["player_id", "game_id", "game_date", "label", "log_baseline_views"]]
+                      .assign(day=k, date=g["game_date"] + pd.Timedelta(days=k)) for k in days])
+    long = long.merge(w[["player_id", "date", "views"]], on=["player_id", "date"], how="inner")
+    long["log_ratio"] = np.log(long["views"] + 1) - long["log_baseline_views"]   # base = log1p(median)
+    names = {0: "no reaction", 1: "favorable", 2: "unfavorable"}
+    curve = long.groupby(["label", "day"]).agg(log_ratio=("log_ratio", "mean"),
+                                                player_games=("game_id", "size")).reset_index()
+    curve["reaction"] = curve["label"].map(names)
+    curve["views_vs_usual"] = np.exp(curve["log_ratio"])
+    curve = curve[["reaction", "day", "views_vs_usual", "player_games"]]
+    curve.to_csv(config.OUTPUT_DIR / "reaction_duration.csv", index=False)
+
+    wide = long.pivot_table(index=["player_id", "game_id", "label"], columns="day",
+                            values="log_ratio").reset_index()
+    wide["peak"] = wide[[0, 1, 2]].max(axis=1)
+    wide["late"] = wide[[3, 4, 5]].mean(axis=1)
+    r = wide[wide["label"] > 0].dropna(subset=["peak", "late"]).merge(
+        df[["player_id", "game_id", "position", "log_baseline_views", "surprise_z", "team_win",
+            "prime_time"]], on=["player_id", "game_id"]).dropna(subset=["surprise_z"])
+    r["unfavorable"] = (r["label"] == 2).astype(int)
+    rows = []
+    for name, extra in (("fame and position only", ""),
+                        ("also fantasy surprise, result, prime time", " + surprise_z + team_win + prime_time")):
+        fit = smf.ols("late ~ peak + unfavorable + log_baseline_views + C(position)" + extra,
+                      data=r).fit(cov_type="cluster", cov_kwds={"groups": r["player_id"]})
+        lo, hi = fit.conf_int().loc["unfavorable"]
+        rows.append({"controls": name, "unfavorable_minus_favorable": fit.params["unfavorable"],
+                     "ci_low": lo, "ci_high": hi, "p_value": fit.pvalues["unfavorable"],
+                     "player_games": int(fit.nobs)})
+    test = pd.DataFrame(rows)
+    test.to_csv(config.OUTPUT_DIR / "reaction_duration_test.csv", index=False)
+    return curve, test

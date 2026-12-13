@@ -296,6 +296,152 @@ def fetch_pageviews(title, start="20210701", end=None):
                          "views": [i["views"] for i in items]})
 
 
+def find_redirects(titles):
+    """{title: titles of the main-namespace pages that redirect to its article}. A saved title
+    that has since become a redirect itself (article renamed after we matched it) is followed
+    to the current article, and that article's title is included too. 50 titles per request."""
+    out = {t: [] for t in titles}
+    titles = list(dict.fromkeys(titles))
+    for i in range(0, len(titles), 50):
+        chunk = titles[i:i + 50]
+        params = {"action": "query", "format": "json", "prop": "redirects", "redirects": 1,
+                  "rdnamespace": 0, "rdlimit": "max", "rdprop": "title",
+                  "titles": "|".join(t.replace("_", " ") for t in chunk)}
+        cont = {}
+        while True:
+            time.sleep(SEARCH_PAUSE)
+            r = _get(WIKI_API, params={**params, **cont})
+            r.raise_for_status()
+            j = r.json()
+            q = j.get("query", {})
+            alias = {m["from"]: m["to"] for k in ("normalized", "redirects") for m in q.get(k, [])}
+            back = {}                                  # current article title -> saved titles
+            for t in chunk:
+                name = t.replace("_", " ")
+                for _ in range(3):                     # title -> normalized title -> redirect target
+                    name = alias.get(name, name)
+                back.setdefault(name, []).append(t)
+                if name != t.replace("_", " "):        # renamed since we matched it
+                    out[t].append(name)
+            for p in q.get("pages", {}).values():
+                for t in back.get(p.get("title"), []):
+                    out[t] += [x["title"] for x in p.get("redirects", [])]
+            if "continue" not in j:
+                break
+            cont = j["continue"]
+    return {t: [x for x in dict.fromkeys(v) if x.replace(" ", "_") != t.replace(" ", "_")]
+            for t, v in out.items()}
+
+
+def _refresh_views(frame, key_cols, title_of, end, label):
+    """Fetch each series again from 2 days before its last saved day up to `end` and merge,
+    keeping the new numbers for overlapping days. frame: player_id, date, views (+ redirect).
+    title_of: key tuple -> title. Checkpoints with `label` progress lines."""
+    last = frame.groupby(key_cols)["date"].max()
+    new = []
+    for n, (key, day) in enumerate(last.items(), 1):
+        key = key if isinstance(key, tuple) else (key,)
+        start = (pd.Timestamp(day) - pd.Timedelta(days=2)).strftime("%Y%m%d")
+        pv = fetch_pageviews(title_of(key), start, end)
+        if len(pv):
+            new.append(pv.assign(**dict(zip(key_cols, key))))
+        time.sleep(PAGEVIEW_PAUSE)
+        if n % 200 == 0:
+            print(f"  {label}: {n}/{len(last)} refreshed")
+    if not new:
+        return frame
+    merged = pd.concat([frame] + new, ignore_index=True)
+    return merged.drop_duplicates(key_cols + ["date"], keep="last").sort_values(key_cols + ["date"])
+
+
+def update(start="20210701", end=None, limit=None):
+    """Bring the saved pageviews up to date and add the views of each article's redirects.
+    Safe to re-run: each step skips finished work and checkpoints as it goes.
+
+    1. Redirect list: for every matched article, the pages that redirect to it (old titles of
+       renamed articles, nicknames, misspellings) -> wiki_redirects.csv (player_id, title,
+       redirect). The pageviews API counts each exact title separately, so a renamed article
+       loses its views from before the rename unless the old title is added back.
+    2. Redirect views: daily views of each redirect from `start` -> wiki_redirect_daily.parquet
+       (player_id, redirect, date, views). labels.wiki_views adds them to his article's views.
+    3. Refresh: views from 2 days before the last saved day up to `end` (default today) for
+       every player in wiki_daily.parquet and every redirect.
+    limit: only the first N players in steps 1-2 (a quick test)."""
+    end = end or pd.Timestamp.today().strftime("%Y%m%d")
+    p = config.PERCEPTION_DIR
+    titles = pd.read_csv(p / "wiki_titles.csv").dropna()
+    if limit:
+        titles = titles.head(limit)
+    list_path, red_path = p / "wiki_redirects.csv", p / "wiki_redirect_daily.parquet"
+
+    saved = (pd.read_csv(list_path) if list_path.exists()
+             else pd.DataFrame(columns=["player_id", "title", "redirect"]))
+    looked_up = set(zip(saved["player_id"], saved["title"]))
+    todo = titles[[(a, b) not in looked_up for a, b in zip(titles["player_id"], titles["title"])]]
+    if len(todo):
+        print(f"  looking up redirects for {len(todo)} articles ...")
+        found = find_redirects(list(todo["title"]))
+        rows = [{"player_id": pid, "title": t, "redirect": r}
+                for pid, t in zip(todo["player_id"], todo["title"]) for r in found.get(t, [])]
+        # an article with no redirects still gets a row (redirect empty) so it isn't looked up again
+        rows += [{"player_id": pid, "title": t, "redirect": None}
+                 for pid, t in zip(todo["player_id"], todo["title"]) if not found.get(t)]
+        saved = pd.concat([saved, pd.DataFrame(rows)], ignore_index=True)
+        saved.to_csv(list_path, index=False)
+    pairs = saved.dropna(subset=["redirect"])
+    pairs = pairs[pairs["player_id"].isin(titles["player_id"])]
+    # a redirect shared by two matched players' articles can't be split between them: skip it
+    shared = pairs.groupby("redirect")["player_id"].transform("nunique") > 1
+    if shared.any():
+        print(f"  skipping {pairs.loc[shared, 'redirect'].nunique()} redirects listed for two players")
+    pairs = pairs[~shared].drop_duplicates(["player_id", "redirect"])
+    print(f"  {len(pairs)} redirects for {pairs['player_id'].nunique()} players")
+
+    red = (pd.read_parquet(red_path) if red_path.exists()
+           else pd.DataFrame(columns=["player_id", "redirect", "date", "views"]))
+    have = set(zip(red["player_id"], red["redirect"])) | set(
+        pd.read_csv(p / "wiki_redirects_empty.csv").itertuples(index=False, name=None)
+        if (p / "wiki_redirects_empty.csv").exists() else [])
+    todo = [(a, b) for a, b in zip(pairs["player_id"], pairs["redirect"]) if (a, b) not in have]
+    frames, empty = [red], []
+    for n, (pid, rd) in enumerate(todo, 1):
+        pv = fetch_pageviews(rd, start, end)
+        if len(pv):
+            frames.append(pv.assign(player_id=pid, redirect=rd))
+        else:
+            empty.append((pid, rd))                     # no views at all: remember, don't re-ask
+        time.sleep(PAGEVIEW_PAUSE)
+        if n % 200 == 0 or n == len(todo):
+            pd.concat(frames, ignore_index=True).to_parquet(red_path, index=False)
+            _append_empty(p / "wiki_redirects_empty.csv", empty)
+            empty = []
+            print(f"  redirect views: {n}/{len(todo)}")
+    red = pd.concat(frames, ignore_index=True)
+
+    if limit:
+        print("  --limit run: skipping the refresh step")
+        return
+    daily_path = p / "wiki_daily.parquet"
+    daily = pd.read_parquet(daily_path)
+    title_of = dict(zip(titles["player_id"], titles["title"]))
+    daily = daily[daily["player_id"].isin(title_of)]
+    print(f"  refreshing {daily['player_id'].nunique()} articles up to {end} ...")
+    daily = _refresh_views(daily, ["player_id"], lambda k: title_of[k[0]], end, "articles")
+    daily.to_parquet(daily_path, index=False)
+    if len(red):
+        print(f"  refreshing {len(red.groupby(['player_id', 'redirect']))} redirects up to {end} ...")
+        red = _refresh_views(red, ["player_id", "redirect"], lambda k: k[1], end, "redirects")
+        red.to_parquet(red_path, index=False)
+    print(f"Done: articles through {daily['date'].max():%Y-%m-%d}, "
+          f"{len(red)} redirect rows")
+
+
+def _append_empty(path, pairs):
+    if pairs:
+        old = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=["player_id", "redirect"])
+        pd.concat([old, pd.DataFrame(pairs, columns=["player_id", "redirect"])]).to_csv(path, index=False)
+
+
 def collect(player_ids, rosters, start="20210701", end=None, limit=None, names=None):
     """Pull pageviews for the given players and save them. Safe to re-run: skips done players.
     names: optional {player_id: the name he goes by} (player stats), tried first when searching."""

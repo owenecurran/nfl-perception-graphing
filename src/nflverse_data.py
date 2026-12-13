@@ -45,14 +45,18 @@ def _cached(name, seasons, loader, required=()):
 
 
 def _regular_season(df):
-    """Keep regular-season rows. Column names differ across seasons (season_type vs game_type),
-    so a row counts as regular season if either column says REG."""
+    """Keep regular-season rows up to the data cutoff (config.LAST_WEEK). Column names differ
+    across seasons (season_type vs game_type), so a row counts as regular season if either
+    column says REG."""
     cols = [c for c in ("season_type", "game_type") if c in df.columns]
     if not cols:
         return df
     mask = pd.Series(False, index=df.index)
     for col in cols:
         mask |= df[col].eq("REG")
+    if {"season", "week"} <= set(df.columns):
+        for season, week in config.LAST_WEEK.items():
+            mask &= ~(df["season"].astype(int).eq(season) & df["week"].astype(int).gt(week))
     return df[mask].copy()
 
 
@@ -97,6 +101,29 @@ def load_pfr(stat_type, seasons=config.SEASONS):
     return _regular_season(_cached(
         f"pfr_{stat_type}", seasons,
         lambda s: nfl.load_pfr_advstats([s], stat_type=stat_type, summary_level="week").to_pandas()))
+
+
+def load_ff_opportunity(seasons=config.SEASONS):
+    """Expected fantasy points from each player's chances (ffverse's ffopportunity model, via
+    nflverse): what his targets, carries and pass attempts usually produce given depth, field
+    position and so on. Weekly; includes playoff weeks (the player-game join drops them).
+    Players with no chances in a game are not listed. Same scoring as player_stats PPR
+    (checked: 4 per passing TD, -2 per INT, 0.04 per passing yard)."""
+    df = _cached("ff_opportunity", seasons,
+                 lambda s: nfl.load_ff_opportunity([s], stat_type="weekly").to_pandas())
+    df = df.dropna(subset=["player_id"]).copy()          # team-level rows have no player
+    df["season"], df["week"] = df["season"].astype(int), df["week"].astype(int)   # stored as text
+    return df
+
+
+def load_contracts():
+    """Every contract (OverTheCap via nflverse): gsis_id, year_signed, years, apy_cap_pct
+    (average per year as a share of the cap), draft_overall. One file, cached once like trades;
+    delete data/raw/contracts.parquet to refresh it."""
+    path = config.RAW_DIR / "contracts.parquet"
+    if not path.exists():
+        nfl.load_contracts().to_pandas().to_parquet(path, index=False)
+    return pd.read_parquet(path)
 
 
 def load_trades():
