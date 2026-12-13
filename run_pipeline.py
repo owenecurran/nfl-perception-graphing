@@ -14,6 +14,19 @@ import config
 from src import analysis, expected, features, flags, impact, labels, prop_lines, train
 
 warnings.filterwarnings("ignore", category=FutureWarning)
+NOTEBOOK_TABLE = config.ROOT / "notebook" / "model_table.parquet"
+
+
+def export_notebook_table(pg):
+    """The columns the class notebook (notebook/nfl_perception.ipynb) reads: ids, every model
+    input and the parts of the label."""
+    from src.models import FEATURE_GROUPS, PERCEPTION_CONTEXT
+    cols = (["player_id", "player_display_name", "position", "team", "season", "week", "game_id"]
+            + FEATURE_GROUPS["all"] + PERCEPTION_CONTEXT
+            + ["wiki_spike", "reddit_spike", "yt_spike", "spike", "n_positive", "n_critical",
+               "n_toned", "net_tone", "label"])
+    pg[[c for c in dict.fromkeys(cols) if c in pg.columns]].to_parquet(NOTEBOOK_TABLE, index=False)
+    print(f"    notebook table written to {NOTEBOOK_TABLE}")
 
 
 def main():
@@ -53,6 +66,8 @@ def main():
     pg.to_parquet(config.PROCESSED_DIR / ("labeled_SYNTHETIC.parquet" if args.synthetic
                                           else "labeled.parquet"), index=False)
     print("    label counts:", pg["label"].value_counts(dropna=False).sort_index().to_dict())
+    if not args.synthetic and config.OUTPUT_DIR == config.ROOT / "outputs":
+        export_notebook_table(pg)           # real runs only; scratch trials change OUTPUT_DIR
     ev = labels.build_evidence(pg, synthetic=args.synthetic)
     print(f"    {len(ev)} posts/videos saved as evidence for the labels")
 

@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import PathPatch
 from matplotlib.path import Path as MplPath
+from sklearn.metrics import f1_score
 
 import config
 
@@ -101,7 +102,12 @@ for i, (key, name) in enumerate(MODELS.items()):
         ax.text(x, row["ci_high"] + 0.012, f"{row['macro_f1']:.2f}", ha="center", va="bottom",
                 fontsize=8.5, color=INK)
     ax.bar(0, 0, color=SERIES[i], label=name)                  # legend handle
-ax.axhline(1 / 3, color=INK_2, lw=1, label="Random guessing (3 classes)")
+# Baseline: always answering "none" (macro-F1 of a constant guess; uniform random guessing
+# would score lower still, because the reactions are rare)
+test_labels = load("test_predictions")["label"]
+always_none = f1_score(test_labels, np.zeros(len(test_labels), dtype=int), average="macro",
+                       labels=list(config.LABELS))
+ax.axhline(always_none, color=INK_2, lw=1, label="Always 'none'")
 ax.set_xticks(range(len(GROUPS)), [GROUP_NAMES[g] for g in GROUPS])
 ax.set_xlim(-0.6, len(GROUPS) - 0.4)
 ax.set_ylim(0, max(boot["ci_high"]) + 0.16)

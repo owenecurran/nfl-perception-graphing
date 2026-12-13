@@ -9,4 +9,5 @@ requests>=2.31
 vaderSentiment>=3.3   # rule-based tone word list (src/football_tone.py)
 openpyxl>=3.1   # the hand-label sheet (tone_check.py)
 matplotlib>=3.8
+seaborn>=0.13   # plots in the class notebook (notebook/nfl_perception.ipynb)
 ipykernel>=6.29   # only for running chart cells in VS Code

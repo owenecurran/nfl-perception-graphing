@@ -37,6 +37,41 @@ Research questions:
   (`analysis.pay_and_pedigree`: are highly paid / first-round players judged differently for the
   same game?), and two label checks (`source_agreement`, `reaction_duration`).
 
+## Class notebook (`notebook/nfl_perception.ipynb`, started Dec 12)
+The course deliverable "a notebook containing your code". **Owen decided (Dec 12): the
+notebook is the source of the report's model results** (macro-F1, confusion matrices, ROC/AUC,
+loss curves, architecture figure). The pipeline still builds the data and labels, the other
+analyses (Q1, Q3-Q6, audience, luck, pay, label checks) and the explorer. `make_charts.py`
+Figures 1-4 (the pipeline's model results) are then not used in the report.
+- **Course style** (Owen's CSCI 4521 homework style guide): `NumpyDataset`, `train`, `test`,
+  `logResults`, `graphLoss`, `trainAndGraph`, `#Training parameters`, `Classifier_3Layers`,
+  2-space indentation in functions (4 in classes), seaborn plots with `plt.show()`, seeds
+  `torch.manual_seed(0)` / `np.random.seed(0)` once in the first cell, one cell per step.
+  The real class notebooks (4.3/4.5) weren't available, so the helpers follow the guide's names.
+- **Simpler than the pipeline (Owen's choice):** `Classifier_3Layers` (Linear-ReLU-Linear-ReLU-
+  Linear, dropout) on one-hot position/team (no embeddings); one-hot labels with class-weighted
+  `nn.CrossEntropyLoss`; Adam, batch 200, 30 epochs, best epoch by validation macro-F1; grid
+  hidden {64, 128} x dropout {0, 0.3, 0.5} x lr {1e-3, 3e-4}. Logistic regression: L2, C in
+  {0.001 ... 10}. No refit on train+val: models trained on 2021-23 are scored on 2025-26. Same
+  feature groups and shared context as the pipeline. Its numbers therefore differ from
+  `run_pipeline.py`'s `metrics_test.csv`.
+- **Class weights = (n / (3 n_class))^power, power picked on validation in the notebook (Dec 12
+  finding).** Full balancing (power 1, what the pipeline uses) made both models over-predict
+  the rare classes. The MLP's validation loss rose from epoch 3 while macro-F1 kept creeping up
+  only because overconfidence pushed predictions back toward "none". Validation 2024 (trained
+  2021-23), logistic regression, all features: power 0 0.502, 0.25 0.544, **0.5 0.555**, 0.75
+  0.527, 1 0.434; fantasy 0.428 -> 0.554, efficiency 0.403 -> 0.515 with power 0.5. MLP (all,
+  2 seeds) about 0.50 -> 0.55-0.57, and its best epoch now sits at the validation-loss minimum
+  (epochs 2-14). With square-root weights the MLP and logistic regression are about level on
+  validation. **The pipeline (`src/models.py`) still uses full balancing**; switching it would
+  likely raise its scores the same way (not done: its model results aren't used in the report).
+- **Data:** `notebook/model_table.parquet` (ids, every model input, the label parts; 78 columns),
+  written by `run_pipeline.py` on real runs only (`export_notebook_table`; scratch trials and
+  synthetic runs don't write it). Until the final run it holds the Dec 7 dress-rehearsal data.
+- Also in it: the label rebuilt from its parts (matches 100%), class balance, a correlation
+  heatmap, a player-clustered bootstrap for the key differences, and a node diagram of the net.
+- No report yet (Owen, Dec 12: "just the notebook").
+
 ## Commands
 ```powershell
 python run_pipeline.py --synthetic --quick   # test on FAKE perception data (outputs/SYNTHETIC_TEST_ONLY)
@@ -108,6 +143,8 @@ python tone_check.py make|label|score                 # hand-label check of comm
 - **`tone_check.py`** — the hand-label sheet (`make`) and its accuracy report (`score`); see Next step 2.
 - **`make_charts.py`** — matplotlib figures in the house style: blue #257de0, orange #f47230,
   favorable blue / unfavorable red #ec4647, hairline grid, rounded bar ends, no dual axes.
+  Figure 1's reference line is the "always none" macro-F1 (about 0.32; fixed Dec 12: it used to
+  sit at 1/3 labeled "random guessing", which is wrong for macro-F1 with rare classes).
 - **`build_explorer.py`** — builds one self-contained HTML page from the `TEMPLATE` string inside
   this file.
   - **Never edit `docs/index.html` by hand.** It is regenerated on every build.
@@ -593,9 +630,9 @@ Everything runs on Owen's desktop
    pay/draft as shared context) are applied too (Dec 12). Not done: r/nfl highlight posts with
    upvotes as a 4th source (riskiest). Not worth it: Google Trends, X/Twitter, paid prop lines,
    more tone tuning.
-9. **Later: a simplified Jupyter notebook version for class** (Owen mentioned it Dec 12; a
-   temporary, simpler version of the project, not started, scope not decided). `make_charts.py`
-   already uses `# %%` cells, which convert to notebook cells directly.
+9. **Class notebook: first version built Dec 12** (see "Class notebook" above). After the final
+   run, `notebook/model_table.parquet` is refreshed automatically; then run the notebook top to
+   bottom in VS Code and commit it with its outputs and `notebook/figures/`.
 
 ## Conventions
 - **Synthetic outputs are format tests only.** Never report them. Q6 and the impact model use
