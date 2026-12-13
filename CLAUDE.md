@@ -17,8 +17,9 @@ pre-trained modules):
   early stopping on validation macro-F1)
 - **Multinomial logistic regression** (scikit-learn)
 
-Each is run on three feature groups (fantasy, efficiency, all). Splits: train 2021-23,
-tune 2024, test 2025-26.
+Each is run on three feature groups (fantasy, efficiency, all), each plus the same shared
+context (game situation, usual pageviews, and since Dec 12 recent output, news flags and
+pay/draft). Splits: train 2021-23, tune 2024, test 2025-26.
 
 Research questions:
 - **Q1** How do fantasy and bettable stats change attention and perception?
@@ -67,7 +68,8 @@ python tone_check.py make|label|score                 # hand-label check of comm
   - `_clutch`: game-winning TD, game-winning drive (including FG drives), clutch drops, clutch EPA, key plays.
   - `_turnovers`: an INT off a receiver's hands goes on the receiver (FTN `is_drop`, 2022+); lost fumbles go to the fumbler.
   - `add_pay_and_draft` (Dec 12): `cap_pct` (contract in force that season), `pay_z` (within
-    position), `draft_pick`, `first_round`. Analysis only, not model inputs.
+    position), `draft_pick`, `first_round`. Used by the pay/pedigree analysis and, since
+    Dec 12, as model inputs (shared context, `models.PAY_DRAFT`).
 - **`src/expected.py`** — pre-game expected PPR and `surprise_z` (the x-axis).
   - `add_opportunity` (Dec 12): `chances_ppr`, `td_over_ppr`, `yards_over_ppr` from
     ffopportunity (in-game, so analysis only). 89% of player-games match; the rest had no
@@ -93,6 +95,8 @@ python tone_check.py make|label|score                 # hand-label check of comm
   "Label definition" below). Needs `pip install vaderSentiment`.
 - **`src/models.py`, `src/train.py`, `src/evaluate.py`** — MLP and logistic regression, random
   search, refit, macro-F1, player-clustered bootstrap.
+  - `PERCEPTION_CONTEXT` (shared by every feature group) = `CONTEXT` + `log_baseline_views` +
+    `RECENT_OUTPUT` + `NEWS_FLAGS` + `PAY_DRAFT` (the last three added Dec 12; 23 inputs).
 - **`src/analysis.py`** — Q1 lines vs. reaction, Q3, Q4, Q5, and Q2 by audience
   (`audience_split` → `audience_summary.csv`, `audience_agreement.csv`, `audience_effects.csv`;
   Figure 10), Q3 luck (`q3_luck.csv`, Figure 12), pay and pedigree (`pay_pedigree.csv`,
@@ -425,9 +429,9 @@ Everything runs on Owen's desktop
   - **Found Dec 12:** all three logistic-regression picks use L1 (saga), and `train_logreg` passes
     no `random_state`, so unconverged fits differ run to run. A full re-run on the same data
     (Dec 12, scratch) gave logistic regression all 0.442 (Dec 7: 0.445), efficiency 0.394
-    (0.387), fantasy 0.442 (0.442); the MLP matched exactly (0.475 / 0.458 / 0.453). Suggested
-    fix before the final run: `random_state=config.RANDOM_SEED` in `LogisticRegression` (not
-    applied; Owen's call).
+    (0.387), fantasy 0.442 (0.442); the MLP matched exactly (0.475 / 0.458 / 0.453). **Fixed
+    Dec 12** (Owen agreed): `train_logreg` now passes `random_state=config.RANDOM_SEED`; two L1
+    fits on the same data give identical predictions.
 - **Q2 by audience (Dec 12, on the Dec 7 data; re-check after the final run):**
   - Team subreddits count only their own players (by design), so the split is own fans vs. r/nfl
     (both teams' fans plus neutral fans). 6% of r/nfl threads hit the 2,000-comment cap (team
@@ -493,9 +497,23 @@ Everything runs on Owen's desktop
     the public can't see.
   - Retuning the decision rule (per-class offsets picked on half the 2024 players, scored on the
     other half): +0.030 on the current inputs, only +0.006 with the new inputs.
-  - Not applied yet (Owen's call). Suggested: recent output, news flags and pay/draft into the
-    shared context every group gets (so Q2 stays a fair comparison); leave out reputation (it
-    predicts reaction from past reaction), lines, hidden stats and offsets.
+  - **Applied Dec 12 (Owen agreed):** recent output, news flags and pay/draft go into the shared
+    context every group gets (so Q2 stays a fair comparison). Left out: reputation (it predicts
+    reaction from past reaction), lines, hidden stats, big plays and offsets.
+  - **Check of that exact set** (validation only, same table and settings; MLP mean of 3 seeds,
+    logistic regression L2 with a small C grid), 2024 / 2023:
+
+    | group | MLP before | MLP + shared | LR before | LR + shared |
+    |---|---|---|---|---|
+    | fantasy | 0.471 / 0.471 | 0.498 / 0.502 | 0.423 / 0.434 | 0.429 / 0.443 |
+    | efficiency | 0.448 / 0.450 | 0.486 / 0.496 | 0.377 / 0.390 | 0.403 / 0.411 |
+    | all | 0.481 / 0.479 | 0.501 / 0.503 | 0.424 / 0.426 | 0.434 / 0.444 |
+
+    All 12 comparisons go up. **Efficiency gains most, so the Q2 gap shrinks:** fantasy −
+    efficiency for the MLP falls from +0.023 / +0.021 to +0.012 / +0.006 (LR: +0.046 / +0.044 to
+    +0.026 / +0.032). Part of efficiency's earlier deficit was missing context about the player
+    (how much he usually scores), not the stats themselves. Expect the final test-season Q2
+    numbers to differ from the Dec 7 trial for this reason.
 
 ## Next steps
 1. **Reddit is done, with the 4 audit fixes applied (Dec 4, 7:42 p.m.).** Checked afterwards:
@@ -566,16 +584,18 @@ Everything runs on Owen's desktop
    `make_charts.py` and `build_explorer.py --site`.
    - **Dress rehearsal done Dec 12-13** (scratch, full 20 trials, with everything added Dec 12):
      ran end to end in 49 min, all 13 figures and the explorer built, no errors. The new
-     tables matched the standalone runs exactly. Decide the logistic-regression seed first (see
-     the Dec 7 trial notes).
+     tables matched the standalone runs exactly. The logistic-regression seed is fixed (Dec 12).
 6. **Commit and push:** the Dec 5 tone switch and the Dec 7 fixes were committed and pushed on
    Dec 7 together with the trial page. After the final build, commit `docs/` again.
 7. **Write the report and poster.** A QR code to the Pages URL for the poster was offered.
 8. **Additions discussed Dec 12:** Q2 by audience, the label checks, Q3 luck and pay/pedigree
-   are DONE (built overnight Dec 12-13, uncommitted until Owen reviews). Not done: pay/draft as
-   model inputs (would change the headline models; Owen's call), and r/nfl highlight posts with
+   are DONE and committed (Dec 12). The extra model inputs (recent output, news flags,
+   pay/draft as shared context) are applied too (Dec 12). Not done: r/nfl highlight posts with
    upvotes as a 4th source (riskiest). Not worth it: Google Trends, X/Twitter, paid prop lines,
    more tone tuning.
+9. **Later: a simplified Jupyter notebook version for class** (Owen mentioned it Dec 12; a
+   temporary, simpler version of the project, not started, scope not decided). `make_charts.py`
+   already uses `# %%` cells, which convert to notebook cells directly.
 
 ## Conventions
 - **Synthetic outputs are format tests only.** Never report them. Q6 and the impact model use

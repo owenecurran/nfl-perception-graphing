@@ -331,7 +331,8 @@ def build_player_games(seasons=config.SEASONS):
 
 
 def add_pay_and_draft(pg):
-    """Pay and draft pedigree, for analysis.pay_and_pedigree (not a model input):
+    """Pay and draft pedigree, for analysis.pay_and_pedigree and (since Dec 12) the models'
+    shared context (models.PAY_DRAFT):
       cap_pct      his contract's average per year as a share of the salary cap, for the
                    contract in force that season (the latest one signed by then)
       pay_z        cap_pct standardized within his position (a QB's 10% is ordinary, a RB's isn't)

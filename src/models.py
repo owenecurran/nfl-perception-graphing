@@ -6,6 +6,8 @@
   Model 2  Multinomial logistic regression (scikit-learn), same inputs with one-hot
            position/team, class_weight="balanced".
 
+Each feature group (fantasy / efficiency / all) is combined with the same shared context
+(PERCEPTION_CONTEXT: game situation, his usual pageviews, recent output, news flags, pay/draft).
 Both get the same Preprocessor: medians from the training rows fill gaps (with a missing-value
 indicator per column that has gaps) and numeric columns are standardized with training stats.
 """
@@ -22,7 +24,15 @@ from sklearn.metrics import f1_score
 import config
 from src.features import CONTEXT, EFFICIENCY, FANTASY, TRADITIONAL
 
-PERCEPTION_CONTEXT = CONTEXT + ["log_baseline_views"]
+# Shared context every feature group gets (added Dec 12), so the fantasy-vs-efficiency comparison
+# (Q2) stays fair. Chosen on the validation years only (2024, and 2023 trained on 2021-22): each
+# group's MLP rose about 0.02-0.04 macro-F1 in both years, logistic regression 0.01-0.03.
+RECENT_OUTPUT = ["prev4_ppr", "season_to_date_ppr", "prev_season_ppr", "expected_ppr",
+                 "n_prior_games", "offense_pct"]                        # src/expected.py, snap share
+NEWS_FLAGS = ["injury_pre", "injured_in_game", "returning", "team_changed", "trade_window",
+              "snap_limited"]                                          # src/flags.py
+PAY_DRAFT = ["pay_z", "cap_pct", "draft_pick", "first_round"]          # features.add_pay_and_draft
+PERCEPTION_CONTEXT = CONTEXT + ["log_baseline_views"] + RECENT_OUTPUT + NEWS_FLAGS + PAY_DRAFT
 FEATURE_GROUPS = {
     "fantasy": FANTASY + ["surprise_z"],
     "efficiency": EFFICIENCY + ["impact_score"],
@@ -165,8 +175,10 @@ def train_logreg(prep, train_df, params):
         reg = {"l1_ratio": 1.0 if l1 else 0.0}
     else:
         reg = {"penalty": params["penalty"]}
+    # random_state: the saga solver (L1) shuffles the rows, so without a seed an unconverged fit
+    # gave slightly different scores on every run (Dec 12)
     model = LogisticRegression(C=params["C"], solver=solver, class_weight="balanced",
-                               max_iter=5000, **reg)
+                               max_iter=5000, random_state=config.RANDOM_SEED, **reg)
     model.fit(prep.onehot(train_df), train_df["label"].astype(int))
     return model
 

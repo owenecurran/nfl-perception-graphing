@@ -38,7 +38,7 @@ def main():
     print("2/6 Expected points and surprise scores ...")
     pg = expected.add_surprise(pg)
     pg = expected.add_opportunity(pg)       # in-game expected points from his chances (Q3 luck)
-    pg = features.add_pay_and_draft(pg)     # contract share of the cap, draft pick (analysis only)
+    pg = features.add_pay_and_draft(pg)     # contract share of the cap, draft pick (shared model context)
 
     print("3/6 News flags and snap limits ...")
     pg = flags.add_flags(pg, config.SEASONS)
