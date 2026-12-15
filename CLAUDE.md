@@ -33,6 +33,9 @@ Research questions:
 - **Q4** Are spikes bigger after unexpectedly high or low games? News weeks are excluded.
 - **Q5** Snap-count limits vs. criticism
 - **Q6** Do low-attention stats predict win probability added better than fantasy stats?
+- **Betting talk (added Dec 15, `analysis.betting_talk`):** how much of the talk about a player
+  is about betting, does it follow his lines (beaten / missed) beyond his fantasy surprise, and
+  is it harsher than the rest? Analysis only: never in the label or the model inputs.
 - **Extras added Dec 12** (Owen decides what goes in the report): pay and pedigree
   (`analysis.pay_and_pedigree`: are highly paid / first-round players judged differently for the
   same game?), and two label checks (`source_agreement`, `reaction_duration`).
@@ -126,6 +129,21 @@ python tone_check.py make|label|score                 # hand-label check of comm
 - **`src/text_tools.py`** — `build_matcher` (player names in text; `.find` gives each name's
   position), the off-field word list, and the old critical/positive keyword lists (kept only for
   comparison). Shared by the Reddit and YouTube collectors.
+- **Betting terms (`text_tools.betting` / `betting_terms`, Dec 15):** `BETTING_WORDS` (parlay,
+  SGP, anytime TD, ATS, moneyline, sportsbook names, "my ticket", ...) plus context rules for
+  three ambiguous words. "Leg" counts in parlay phrases ("6 leg parlay", "leg of my SGP", "my
+  last leg", "one leg away"), or as "the last/final leg" next to a betting verb (hit, cashed,
+  busted, cost me) in the same clause, never in a clause about a body or schedule (injury words,
+  "to the leg", "legs", "leg drive", "last leg of the season"). "Props" counts only in betting
+  phrases ("receiving props", "prop bet", "props hit"), not "props to him". "The over/under"
+  not before a hyphen ("over-the-shoulder"). Left out on purpose: "bet", "lock", "cover",
+  "spread", "line", "odds", "Vegas", "units". Checked only on 34 made-up sentences: read a
+  sample of flagged real comments before reporting numbers.
+  - Reddit: whole comment, per player named (`betting`, `betting_critical`, `betting_positive`
+    in `reddit_mentions.parquet`; betting-only comments are saved in `reddit_comments.parquet`
+    but kept out of the explorer's evidence). YouTube: the title only (descriptions carry
+    sportsbook promo codes). Needs `reddit-recount` + `youtube-match` to fill the columns;
+    `labels.py` prints a note and skips them on older files.
 - **`src/football_tone.py`** — the tone of one comment or title toward one player (rules in
   "Label definition" below). Needs `pip install vaderSentiment`.
 - **`src/models.py`, `src/train.py`, `src/evaluate.py`** — MLP and logistic regression, random
@@ -135,7 +153,8 @@ python tone_check.py make|label|score                 # hand-label check of comm
 - **`src/analysis.py`** — Q1 lines vs. reaction, Q3, Q4, Q5, and Q2 by audience
   (`audience_split` → `audience_summary.csv`, `audience_agreement.csv`, `audience_effects.csv`;
   Figure 10), Q3 luck (`q3_luck.csv`, Figure 12), pay and pedigree (`pay_pedigree.csv`,
-  Figure 13), label checks (`source_agreement.csv`; `reaction_duration*.csv`, Figure 11).
+  Figure 13), label checks (`source_agreement.csv`; `reaction_duration*.csv`, Figure 11),
+  betting talk (`betting_summary.csv`, `betting_effects.csv`; no figure yet).
 - **`collect_data.py`** — runs the collectors and the two offline steps; checks the YouTube key format.
 - **`src/collect_*.py`** — collectors; see "Data collection" below. In `collect_reddit.py`,
   `game_matchers` (one game's name matchers) and `comment_tones` (each comment-player pair) are
@@ -603,8 +622,13 @@ Everything runs on Owen's desktop
    python collect_data.py wikipedia --seasons 2026      # articles for players new in weeks 13-14
    python collect_data.py wikipedia-update              # redirect views + refresh to today (1-2 h)
    $env:YOUTUBE_API_KEY="..."; python collect_data.py youtube-update
+   python collect_data.py reddit-recount                # fills the betting columns (Dec 15), offline
+   python collect_data.py youtube-match                 # same for YouTube titles, offline
    python run_pipeline.py; python make_charts.py; python build_explorer.py --site
    ```
+   - The recount rewrites `reddit_mentions.parquet`, `reddit_comments.parquet` and
+     `reddit_threads.parquet` from `reddit_raw/` (never touched). Copy those three files to a
+     backup folder first. Counts other than betting should come out unchanged.
    - Run Reddit first: it re-downloads the 2026 caches. After that, the Wikipedia pair and
      YouTube can run side by side in two terminals.
    - Arctic Shift is near real time (checked Dec 12: Thursday's r/nfl thread had comments up to

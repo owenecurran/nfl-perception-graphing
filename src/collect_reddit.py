@@ -7,12 +7,14 @@ and how many of those use critical, positive or off-field words.
 Outputs:
   data/perception/reddit_mentions.parquet  player_id, game_id, subreddit, thread_id,
                                            thread_title, mentions, critical, positive, offfield
-                                           (counts used for the label)
+                                           (counts used for the label), and betting,
+                                           betting_critical, betting_positive (comments using
+                                           betting terms, text_tools.betting; analysis only)
   data/perception/reddit_comments.parquet  the comments behind those counts that used critical,
-                                           positive or off-field words: player_id, game_id,
-                                           subreddit, thread_id, comment_id, created_utc, score,
-                                           text (first 300 characters), critical, positive,
-                                           offfield, url. Usernames are not kept.
+                                           positive, off-field or betting words: player_id,
+                                           game_id, subreddit, thread_id, comment_id, created_utc,
+                                           score, text (first 300 characters), critical, positive,
+                                           offfield, betting, url. Usernames are not kept.
   data/perception/reddit_threads.parquet   game_id, subreddit, thread_id, thread_title,
                                            n_comments (downloaded; labels.py treats a thread
                                            with almost none as missing)
@@ -32,7 +34,7 @@ import requests
 
 import config
 from src.football_tone import tone_for
-from src.text_tools import build_matcher, tone
+from src.text_tools import betting, build_matcher, tone
 
 API = "https://arctic-shift.photon-reddit.com/api"
 SESSION = requests.Session()
@@ -189,21 +191,32 @@ def comment_tones(comments, matcher, other_names=(), context_matcher=None, conte
 
 def count_mentions(comments, matcher, other_names=(), context_matcher=None, context_ids=frozenset()):
     """Per player: comments mentioning him, and how many of those read as critical / positive
-    toward him or use off-field words (see comment_tones for the arguments).
+    toward him or use off-field words (see comment_tones for the arguments); then how many use
+    betting terms anywhere in the comment, and how many of those are critical / positive toward
+    him. Counts: [mentions, critical, positive, offfield, betting, betting_critical,
+    betting_positive]. Betting is for analysis only; the label never uses it.
     Also returns the toned comments themselves, so each label can be traced back to its posts."""
-    counts, items = {}, []
+    counts, items, bet_cache = {}, [], {}
     for c, _, _, pid, crit, pos, off, tone_score in comment_tones(
             comments, matcher, other_names, context_matcher, context_ids):
-        row = counts.setdefault(pid, [0, 0, 0, 0])
+        key = id(c)                          # a comment naming two players is checked once
+        if key not in bet_cache:
+            bet_cache[key] = betting(c.get("body", ""))
+        bet = bet_cache[key]
+        row = counts.setdefault(pid, [0, 0, 0, 0, 0, 0, 0])
         row[0] += 1
         row[1] += crit
         row[2] += pos
         row[3] += off
-        if crit or pos or off:
+        row[4] += bet
+        row[5] += bet and crit
+        row[6] += bet and pos
+        if crit or pos or off or bet:
             items.append({"player_id": pid, "comment_id": c.get("id"),
                           "created_utc": c.get("created_utc"), "score": c.get("score"),
                           "text": c.get("body", "")[:300], "critical": crit, "positive": pos,
-                          "offfield": off, "tone_score": round(tone_score, 3), "url": _permalink(c)})
+                          "offfield": off, "betting": bet, "tone_score": round(tone_score, 3),
+                          "url": _permalink(c)})
     return counts, items
 
 
@@ -318,7 +331,8 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                     context_ids=opponents.get(sub, frozenset()))
                 g_rows += [{"player_id": pid, "game_id": game["game_id"], "subreddit": sub,
                             "thread_id": t["id"], "thread_title": t.get("title", ""),
-                            "mentions": c[0], "critical": c[1], "positive": c[2], "offfield": c[3]}
+                            "mentions": c[0], "critical": c[1], "positive": c[2], "offfield": c[3],
+                            "betting": c[4], "betting_critical": c[5], "betting_positive": c[6]}
                            for pid, c in counts.items()]
                 g_texts += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
                             for it in items]

@@ -20,6 +20,8 @@ Per player-game we compute
                   VADER + football rules, scored on his part of the comment, cut at +/-0.3)
   own_sub_* / rnfl_*  the Reddit counts and spike split by audience (his team's subreddit vs.
                   r/nfl), for analysis.audience_split; the label itself uses the totals
+  n_betting*, betting_share  comments + titles naming him that use betting terms (and how many
+                  of those are critical / positive toward him), for analysis.betting_talk only
 and the label: 0 none (spike below 1.5x), 1 favorable (net tone > +0.2),
 2 unfavorable (net tone < -0.2). Fewer than 3 toned items, or mixed tone -> no label (dropped).
 Every spike compares a game with his own previous games, so a normal game day is not a spike
@@ -92,6 +94,9 @@ def _wiki_features(pg, wiki):
     return out
 
 
+BET_COLS = ("betting", "betting_critical", "betting_positive")
+
+
 def _prev_mean(pg, col):
     return pg.groupby("player_id")[col].transform(
         lambda s: s.shift(1).rolling(config.BASELINE_GAMES, min_periods=1).mean())
@@ -127,15 +132,27 @@ def _reddit_features(pg, reddit, threads=None):
                         "reddit_positive": df["positive"], "reddit_offfield": df["offfield"],
                         "reddit_spike": np.log((df["mentions"] + 1) / (base + 1))}, index=pg.index)
 
+    # Betting talk (analysis.betting_talk only): comments naming him that use betting terms.
+    # Saved since the betting flag was added; older files lack it until `reddit-recount`.
+    if "betting" in reddit:
+        bet = reddit.groupby(["player_id", "game_id"])[list(BET_COLS)].sum()
+        bet = pg[["player_id", "game_id"]].join(bet, on=["player_id", "game_id"])
+        for c in BET_COLS:
+            out[f"reddit_{c}"] = bet[c].fillna(0).where(in_data)
+    else:
+        print("  labels: reddit_mentions.parquet has no betting column yet "
+              "(run `python collect_data.py reddit-recount`)")
+
     # The same counts split by audience (for analysis.audience_split; the label uses the totals):
     # own_sub = his own team's subreddit (a team sub only counts its own players, see
     # collect_reddit.game_matchers), rnfl = r/nfl (both teams' fans and neutral fans).
     # Same coverage rule as above, so both audiences cover the same games.
     for aud, rows in (("own_sub", reddit[reddit["subreddit"] != "nfl"]),
                       ("rnfl", reddit[reddit["subreddit"] == "nfl"])):
-        a = rows.groupby(["player_id", "game_id"])[["mentions", "critical", "positive"]].sum()
+        cols = ["mentions", "critical", "positive"] + (["betting"] if "betting" in reddit else [])
+        a = rows.groupby(["player_id", "game_id"])[cols].sum()
         a = pg[["player_id", "game_id"]].join(a, on=["player_id", "game_id"])
-        for c in ("mentions", "critical", "positive"):
+        for c in cols:
             out[f"{aud}_{c}"] = a[c].fillna(0).where(in_data)
         base = _prev_mean(pg[["player_id"]].assign(m=out[f"{aud}_mentions"]), "m")
         out[f"{aud}_spike"] = np.log((out[f"{aud}_mentions"] + 1) / (base + 1))
@@ -166,13 +183,24 @@ def _youtube_features(pg, yt):
     yt = yt.assign(day=pd.to_datetime(yt["published_at"], utc=True).dt.tz_localize(None).dt.normalize())
     by_player = {pid: g.sort_values("day") for pid, g in yt.groupby("player_id")}
     cols = ["yt_count", "yt_critical", "yt_positive", "yt_offfield"]
+    has_bet = "betting" in yt                    # since the betting flag (`youtube-match`)
+    if has_bet:
+        cols += ["yt_betting", "yt_betting_critical", "yt_betting_positive"]
+    else:
+        print("  labels: youtube_videos.parquet has no betting column yet "
+              "(run `python collect_data.py youtube-match`)")
     out = pd.DataFrame(0.0, index=pg.index, columns=cols)
     for idx, pid, day in zip(pg.index, pg["player_id"], pg["game_date"]):
         g = by_player.get(pid)
         if g is None or pd.isna(day):
             continue
         w = g[(g["day"] >= day) & (g["day"] < day + pd.Timedelta(days=config.YT_WINDOW_DAYS))]
-        out.loc[idx] = [len(w), w["critical"].sum(), w["positive"].sum(), w["offfield"].sum()]
+        vals = [len(w), w["critical"].sum(), w["positive"].sum(), w["offfield"].sum()]
+        if has_bet:
+            b = w["betting"].astype(bool)
+            vals += [b.sum(), (b & w["critical"].astype(bool)).sum(),
+                     (b & w["positive"].astype(bool)).sum()]
+        out.loc[idx] = vals
     # A window not over when the channels were crawled gets no spike (its titles still count
     # toward tone: a share of critical vs. positive titles isn't biased by a shorter window).
     complete = pg["game_date"] + pd.Timedelta(days=config.YT_WINDOW_DAYS) <= through
@@ -215,6 +243,12 @@ def add_perception(pg, synthetic=False, seed=config.RANDOM_SEED):
         perc["critical_share"] = crit / items.replace(0, np.nan)
         perc["positive_share"] = pos / items.replace(0, np.nan)
         perc["offfield_share"] = off / items.replace(0, np.nan)
+        # betting talk (analysis only, never the label): comments + titles naming him with
+        # betting terms, and how many of those are critical / positive toward him
+        if {"reddit_betting", "yt_betting"} & set(perc.columns):
+            for c in BET_COLS:
+                perc[f"n_{c}"] = perc.reindex(columns=[f"reddit_{c}", f"yt_{c}"]).sum(axis=1, min_count=1)
+            perc["betting_share"] = perc["n_betting"] / items.replace(0, np.nan)
     spikes = perc.reindex(columns=["wiki_spike", "reddit_spike", "yt_spike"])
     perc["spike"] = spikes.mean(axis=1, skipna=True)
     return pd.concat([pg, perc], axis=1)
@@ -256,8 +290,15 @@ def synthetic_perception(pg, seed):
     n_pos = rng.binomial(toned, (1 + tone) / 2)
     n_crit = toned - n_pos
     own_m, own_c, own_p = (rng.binomial(k, 0.68) for k in (items, n_crit, n_pos))   # own team's sub
+    bet = rng.binomial(items, 0.04)                                  # betting talk
+    bet_c = rng.binomial(bet, 0.35)
+    bet_p = rng.binomial(bet - bet_c, 0.3)
+    own_b = rng.binomial(bet, 0.4)
     with np.errstate(invalid="ignore", divide="ignore"):
         return pd.DataFrame({
+            "own_sub_betting": own_b, "rnfl_betting": bet - own_b,
+            "n_betting": bet, "n_betting_critical": bet_c, "n_betting_positive": bet_p,
+            "betting_share": np.where(items > 0, bet / np.maximum(items, 1), np.nan),
             "own_sub_mentions": own_m, "own_sub_critical": own_c, "own_sub_positive": own_p,
             "own_sub_spike": spike + rng.normal(0, 0.25, n),
             "rnfl_mentions": items - own_m, "rnfl_critical": n_crit - own_c,
@@ -308,6 +349,7 @@ def build_evidence(pg, synthetic=False, save=True):
                 "published": m["published"]}))
         rc = _load("reddit_comments")
         if rc is not None and len(rc):
+            rc = rc[rc[["critical", "positive", "offfield"]].any(axis=1)]   # not betting-only ones
             m = rc.merge(keys.drop(columns="game_date"), on=["player_id", "game_id"])
             parts.append(pd.DataFrame({
                 **{k: m[k] for k in ("player_id", "game_id", "season", "week")},

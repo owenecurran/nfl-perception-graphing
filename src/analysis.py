@@ -10,6 +10,8 @@ Q5  planned snap-count limits: does criticism follow lower totals even when per-
 Q2 by audience (audience_split): his own team's subreddit vs. r/nfl. Does each audience's
     attention and tone follow fantasy surprise, efficiency impact, or the team's result?
 pay_and_pedigree: are highly paid or first-round players judged differently for the same game?
+betting_talk: how much of the talk about a player is about betting, and does it follow his
+    lines (beaten / missed) beyond his fantasy surprise? Is betting talk harsher?
 Label checks (for the report):
     source_agreement    do the Wikipedia, Reddit and YouTube spikes (and Reddit vs. YouTube
                         tone) rise and fall together?
@@ -301,6 +303,96 @@ def pay_and_pedigree(df):
     out = pd.DataFrame(rows)
     out.to_csv(config.OUTPUT_DIR / "pay_pedigree.csv", index=False)
     return out
+
+
+BET_DRIVERS = {"props_beat": "+1 line beaten", "props_missed": "+1 line missed",
+               "surprise_z": "fantasy surprise (+1 SD)", "impact_z": "efficiency impact (+1 SD)",
+               "team_win": "team won"}
+BET_MIN_MENTIONS = 10          # a share of betting talk needs enough comments to mean something
+
+
+def _tone(pos, crit):
+    return (pos - crit) / (pos + crit) if (pos + crit) else np.nan
+
+
+def betting_talk(df):
+    """Betting talk: Reddit comments and YouTube titles naming him that use betting terms
+    (text_tools.betting: parlays, props, the over/under, sportsbooks, 'my last leg' ...).
+    Analysis only; never part of the label or the model inputs.
+
+    betting_summary.csv  per group: mentions, betting mentions per 100, net tone of betting talk
+                         vs. the rest of the talk about him, and the share of his critical /
+                         positive items that are betting talk. Groups: all games, audience
+                         (own team's subreddit vs. r/nfl), position, season, his lines
+                         (missed more / even / beat more) and the label.
+    betting_effects.csv  regressions on weeks without news, CIs clustered by player:
+                         betting talk (log(1 + count)), its share of mentions (games with 10+
+                         mentions) and its net tone (3+ toned betting items) on lines beaten,
+                         lines missed, fantasy surprise, efficiency impact and the result, plus
+                         prime time, home, his usual Wikipedia views and position. Beaten and
+                         missed lines are counted separately, so 'missed minus beaten' says
+                         whether bettors talk more after a miss."""
+    if "n_betting" not in df:
+        print("  betting talk skipped: no betting columns (run reddit-recount and youtube-match)")
+        return None
+    d = df[df["n_betting"].notna() & df["n_tone_items"].notna()].copy()
+    d["lines"] = pd.Series(np.select([d["net_beat"] < 0, d["net_beat"] > 0], ["missed more", "beat more"],
+                                     "even"), index=d.index).where(d["net_beat"].notna())
+    d["label_name"] = d["label"].map({0: "no reaction", 1: "favorable", 2: "unfavorable"})
+
+    def row(group, value, g):
+        bp, bc = g["n_betting_positive"].sum(), g["n_betting_critical"].sum()
+        p, c = g["n_positive"].sum(), g["n_critical"].sum()
+        return {"group": group, "value": value, "player_games": len(g),
+                "mentions": g["n_tone_items"].sum(), "betting": g["n_betting"].sum(),
+                "betting_per_100_mentions": 100 * g["n_betting"].sum() / g["n_tone_items"].sum(),
+                "games_with_betting_talk": (g["n_betting"] > 0).mean(),
+                "net_tone_betting": _tone(bp, bc), "net_tone_other": _tone(p - bp, c - bc),
+                "betting_share_of_critical": bc / c if c else np.nan,
+                "betting_share_of_positive": bp / p if p else np.nan}
+
+    rows = [row("all games", "all", d)]
+    if "own_sub_betting" in d:
+        for a, name in AUDIENCES.items():
+            g = d[d[f"{a}_mentions"].notna()]
+            m, b = g[f"{a}_mentions"].sum(), g[f"{a}_betting"].sum()
+            rows.append({"group": "audience (Reddit only)", "value": name, "player_games": len(g),
+                         "mentions": m, "betting": b, "betting_per_100_mentions": 100 * b / m,
+                         "games_with_betting_talk": (g[f"{a}_betting"] > 0).mean()})
+    for col, group in (("position", "position"), ("season", "season"), ("lines", "his lines"),
+                       ("label_name", "label")):
+        for v, g in d[d[col].notna()].groupby(col):
+            rows.append(row(group, v, g))
+    summary = pd.DataFrame(rows)
+    summary.to_csv(config.OUTPUT_DIR / "betting_summary.csv", index=False)
+
+    ctrl = ["prime_time", "is_home", "log_baseline_views"]
+    base = d[d["news_flag"] == 0].dropna(subset=list(BET_DRIVERS) + ctrl)
+    base = base.assign(log_betting=np.log1p(base["n_betting"]),
+                       betting_tone=(base["n_betting_positive"] - base["n_betting_critical"])
+                       / (base["n_betting_positive"] + base["n_betting_critical"]).replace(0, np.nan))
+    toned = base["n_betting_positive"] + base["n_betting_critical"]
+    rows = []
+    for outcome, y, sample in (
+            ("betting talk, log(1 + count)", "log_betting", base),
+            ("betting share of mentions", "betting_share", base[base["n_tone_items"] >= BET_MIN_MENTIONS]),
+            ("net tone of betting talk", "betting_tone", base[toned >= config.MIN_TONED_ITEMS])):
+        if len(sample) < 100:
+            print(f"  betting talk: only {len(sample)} games for '{outcome}', skipped")
+            continue
+        fit = smf.ols(f"{y} ~ " + " + ".join(list(BET_DRIVERS) + ctrl) + " + C(position)",
+                      data=sample).fit(cov_type="cluster", cov_kwds={"groups": sample["player_id"]})
+        tests = [(name, v) for v, name in BET_DRIVERS.items()] + [
+            ("missed minus beaten", "props_missed - props_beat")]
+        for name, expr in tests:
+            t = fit.t_test(expr + " = 0")
+            lo, hi = t.conf_int()[0]
+            rows.append({"outcome": outcome, "driver": name, "estimate": float(t.effect[0]),
+                         "ci_low": lo, "ci_high": hi, "p_value": float(t.pvalue),
+                         "player_games": int(fit.nobs), "players": sample["player_id"].nunique()})
+    effects = pd.DataFrame(rows)
+    effects.to_csv(config.OUTPUT_DIR / "betting_effects.csv", index=False)
+    return summary, effects
 
 
 SPIKES = {"wiki_spike": "Wikipedia", "reddit_spike": "Reddit", "yt_spike": "YouTube"}

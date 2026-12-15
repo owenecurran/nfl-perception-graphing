@@ -51,6 +51,75 @@ def tone(text):
     return bool(_CRIT.search(text)), bool(_POS.search(text)), bool(_OFF.search(text))
 
 
+# ------------------------------------------------------------------ betting talk
+# Analysis only: never part of the label or the model inputs.
+# Terms that mean betting on their own. Left out on purpose: "bet" ("I bet he's hurt"), "lock",
+# "cover" (coverage), "spread" ("spread the field"), "line" (O-line), "odds" ("against all
+# odds"), "vegas" (the Raiders), "units" (special teams), "caesars" (the Superdome),
+# "over"/"under" alone. "leg" and "prop(s)" are checked in context below.
+BETTING_WORDS = [
+    "parlay", "parlays", "sgp", "sgps", "same game parlay", "teaser", "anytime td", "anytime tds",
+    "anytime touchdown", "atd", "over/under", "o/u", "ats",
+    "against the spread", "covered the spread", "cover the spread", "moneyline", "money line",
+    "sportsbook", "sportsbooks", "the books", "bookie", "fanduel", "draftkings", "betmgm",
+    "espn bet", "bet365", "prizepicks", "underdog fantasy", "my bet", "my bets", "bet slip",
+    "betslip", "my ticket", "my slip", "bettors", "sports betting", "gambling", "gamblers",
+    "odds boost", "boosted odds", "cash out", "cashed out", "ticket cashed", "cashed my",
+]
+_BET = _compile(BETTING_WORDS)
+# "the over" / "the under", but not "the over-the-shoulder catch" or "the under-thrown ball".
+_OVER = re.compile(r"\bthe\s+(?:over|under)\b(?![-/']|\s+(?:the|thrown|throw|center|route))",
+                   re.IGNORECASE)
+
+# "prop" / "props": betting only in these phrases. "Props to him", "give him his props" are kudos.
+_PROP = re.compile(
+    r"\b(?:player|td|touchdown|yardage|yards|receiving|rushing|passing|reception|receptions|"
+    r"anytime|sack|tackle|catch|catches|completion|completions|attempt|attempts)\s+props?\b"
+    r"|\bprops?\s+(?:bets?|lines?|hit|hits|cashed|busted|bust|missed|parlay|sgp)\b"
+    r"|\b(?:over|under)\s+(?:on\s+)?(?:his|the|my|her)\s+props?\b"
+    r"|\b(?:his|the|my)\s+props?\s+(?:is|was|were|are)\s+(?:at|set)\b", re.IGNORECASE)
+
+# "leg": betting on its own in these phrases ...
+_LEG_SURE = re.compile(
+    r"\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|twelve)[- ]?leg(?:ger)?s?\s+"
+    r"(?:parlay|sgp|teaser|bet)"                                   # "6 leg parlay", "4-legger"
+    r"|\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|twelve)[- ]?legger\b"
+    r"|\blegs?\s+of\s+(?:my|the|a|his|this|that)\s+(?:parlay|sgp|teaser|bet|ticket|slip)\b"
+    r"|\b(?:parlay|sgp|teaser|ticket|slip)\s+legs?\b"              # "parlay leg"
+    r"|\bmy\s+(?:(?:last|final|only|first|second|third|1st|2nd|3rd|\d+th|one|lone)\s+)?leg\b"  # "he was my last leg"
+    r"|\bone\s+leg\s+(?:away|short|from)\b"                        # "one leg away"
+    r"|\bleg\s+(?:away|short)\b", re.IGNORECASE)
+# ... and otherwise only next to a betting verb in the same clause ("the last leg hit"),
+_LEG = re.compile(r"\b(?:last|final|other|only|first|second|third|1st|2nd|3rd|\d+th|the)\s+leg\b",
+                  re.IGNORECASE)
+_LEG_BET_VERB = re.compile(
+    r"\b(?:hit|hits|hitting|cash|cashed|cashes|sweat|sweating|busted|bust|bricked|needed|need|"
+    r"came through|come through|killed me|ruined|cost me|won me|screwed me|sold me)\b", re.IGNORECASE)
+# ... and never when the clause is about a body ("his leg bent", "last legs", "leg drive").
+_LEG_BODY = re.compile(
+    r"\b(?:legs|injur\w*|hurt\w*|knee|ankle|hamstring|quad|calf|shin|foot|thigh|hip|groin|cramp\w*|"
+    r"broke|broken|fracture\w*|cart|carted|trainer|tent|twist\w*|bent|rolled|landed|fell|"
+    r"tackled?|mri|limp\w*|brace|leg drive|leg whip|sea legs|(?:in|to|on|at|by)\s+the\s+leg|"
+    r"leg\s+of\s+(?:the\s+|this\s+|our\s+)?(?:season|year|trip|schedule|road|journey|playoff\w*))\b",
+    re.IGNORECASE)
+_BET_CLAUSE = re.compile(r"(?<=[.!?;])\s+|\n+|\s(?=but\b)", re.IGNORECASE)
+
+
+def betting_terms(text):
+    """The betting terms one comment or title uses (empty list: no betting talk)."""
+    text = (text or "").replace("’", "'")
+    found = [m.group(0).lower() for rx in (_BET, _OVER, _PROP, _LEG_SURE) for m in rx.finditer(text)]
+    for clause in _BET_CLAUSE.split(text):
+        if _LEG.search(clause) and _LEG_BET_VERB.search(clause) and not _LEG_BODY.search(clause):
+            found.append(_LEG.search(clause).group(0).lower())
+    return found
+
+
+def betting(text):
+    """True if the comment or title talks about betting."""
+    return bool(betting_terms(text))
+
+
 # ------------------------------------------------------------------ name matching
 NICKNAMES = {
     # "nickname": "full name as in nflverse player_display_name" (Jr./Sr./III can be left off);

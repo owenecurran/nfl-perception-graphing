@@ -7,8 +7,9 @@ and pull durations/stats (videos.list, 1 unit per 50 videos).
 Set the key first:  export YOUTUBE_API_KEY=...
 Output: data/perception/youtube_videos.parquet with one row per (video, player mentioned):
 player_id, video_id, channel_id, published_at, title, duration_s, views, likes,
-critical, positive, offfield, tone_score, url. Each video is also the "evidence" shown for a
-label. Tone: football_tone.title_tone on the title (his part of it if the title names him).
+critical, positive, offfield, betting, tone_score, url. Each video is also the "evidence" shown
+for a label. Tone: football_tone.title_tone on the title (his part of it if the title names him).
+betting: the title uses betting terms (text_tools.betting; analysis only, not in the label).
 
 Notes: Shorts exist from 2021; the API has no Shorts flag, so we keep videos <= 180 s.
 View counts are today's totals (and Shorts views were redefined on 2025-03-31), so the
@@ -23,7 +24,7 @@ import requests
 
 import config
 from src.football_tone import title_tone
-from src.text_tools import build_matcher, tone
+from src.text_tools import betting, build_matcher, tone
 
 API = "https://www.googleapis.com/youtube/v3"
 MAX_SHORT_SECONDS = 180
@@ -281,12 +282,13 @@ def match_players(raw, players):
             continue
         title, spans = matcher.find(v["title"])          # tone from the title only
         off = tone(v["title"])[2]
+        bet = betting(v["title"])        # title only: descriptions carry sportsbook promo codes
         for pid in ids:
             crit, pos, tone_score = title_tone(title, spans, pid, coaches)
             rows.append({**{k: v[k] for k in ("video_id", "channel_id", "published_at", "title",
                                                "duration_s", "views", "likes")},
                          "player_id": pid, "critical": crit, "positive": pos, "offfield": off,
-                         "tone_score": round(tone_score, 3),
+                         "betting": bet, "tone_score": round(tone_score, 3),
                          "url": f"https://www.youtube.com/shorts/{v['video_id']}"})
     out = pd.DataFrame(rows)
     out.to_parquet(config.PERCEPTION_DIR / "youtube_videos.parquet", index=False)

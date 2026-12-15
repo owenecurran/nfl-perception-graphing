@@ -89,6 +89,11 @@ def main():
     pay = analysis.pay_and_pedigree(pg)
     if pay is not None:
         print(pay.round(3).to_string(index=False))
+    bets = analysis.betting_talk(pg)
+    if bets is not None:
+        print(bets[0][bets[0]["group"].isin(["all games", "his lines", "label"])]
+              .round(3).to_string(index=False))
+        print(bets[1].round(3).to_string(index=False))
     print(analysis.source_agreement(pg).round(3).to_string(index=False))
     wiki = None if args.synthetic else labels.wiki_views()
     if wiki is not None:
