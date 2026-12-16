@@ -11,9 +11,10 @@ TRAIN_SEASONS = [2021, 2022, 2023]
 VAL_SEASONS = [2024]
 TEST_SEASONS = [2025, 2026]
 POSITIONS = ["QB", "RB", "WR", "TE"]
-# Data cutoff (decided Dec 12): 2026 stops after week 14 (last game Mon Dec 14), even if a later
-# download has more weeks, so every source covers the same games. Final data grab: Wed Dec 16.
-LAST_WEEK = {2026: 14}
+# Data cutoff (moved Dec 15 from week 14, for the poster deadline): 2026 stops after week 13
+# (last game Mon Dec 7), even if a later download has more weeks, so every source covers the
+# same games. On Dec 15 week 14 was still incomplete in PFR advstats, ff_opportunity and FTN.
+LAST_WEEK = {2026: 13}
 
 # ---------------------------------------------------------------- paths
 ROOT = Path(__file__).resolve().parent

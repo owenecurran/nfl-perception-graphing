@@ -36,6 +36,9 @@ Research questions:
 - **Betting talk (added Dec 15, `analysis.betting_talk`):** how much of the talk about a player
   is about betting, does it follow his lines (beaten / missed) beyond his fantasy surprise, and
   is it harsher than the rest? Analysis only: never in the label or the model inputs.
+- **Judged harsher (added Dec 15, `analysis.judged_harsher`, Figures 14-15):** which players,
+  and which teams' players (by own fans and by r/nfl), get a harsher or kinder tone than games
+  like theirs? Results under "Label definition" below.
 - **Extras added Dec 12** (Owen decides what goes in the report): pay and pedigree
   (`analysis.pay_and_pedigree`: are highly paid / first-round players judged differently for the
   same game?), and two label checks (`source_agreement`, `reaction_duration`).
@@ -73,13 +76,24 @@ Figures 1-4 (the pipeline's model results) are then not used in the report.
   synthetic runs don't write it). Until the final run it holds the Dec 7 dress-rehearsal data.
 - Also in it: the label rebuilt from its parts (matches 100%), class balance, a correlation
   heatmap, a player-clustered bootstrap for the key differences, and a node diagram of the net.
+- **Two labels since Dec 15 (Owen's choice: "add tone-only label", not replace).** Every
+  modelling cell loops over `tasks = {"reaction": "label", "verdict": "verdict"}`; results are
+  keyed `(task, group)` / `(task, model, group)`; the reaction label runs first, so its numbers
+  are what a reaction-only run gives. **Verdict label** = built in the notebook from
+  `n_toned`/`net_tone` (not in `labels.py` or the pipeline): 1 favorable / 2 unfavorable when 3+
+  toned items lean past ±0.2, spike or not; 0 none otherwise; no game dropped. Final data: 6,115
+  favorable, 3,080 unfavorable, 24,533 none (reaction label: 1,880 / 763 / 27,589, 3,496
+  dropped). Why: 6,260 reaction-"none" games already have a clear tone, so the spike rule, not
+  missing data, makes most games "none". Caveat: no "vs. his own usual attention", so famous
+  players reach 3 toned items more easily. The pipeline's figures (Q1 lines, reaction duration,
+  explorer colors) still use the reaction label.
 - No report yet (Owen, Dec 12: "just the notebook").
 
 ## Commands
 ```powershell
 python run_pipeline.py --synthetic --quick   # test on FAKE perception data (outputs/SYNTHETIC_TEST_ONLY)
 python run_pipeline.py                       # real run (needs data/perception from the collectors)
-python make_charts.py                        # 13 figures -> outputs/<run>/figures (# %% cells for VS Code)
+python make_charts.py                        # 15 figures -> outputs/<run>/figures (# %% cells for VS Code)
 python build_explorer.py --site              # interactive page -> outputs/<run>/player_explorer.html + docs/index.html
 python collect_data.py wikipedia|reddit|youtube-discover|youtube-crawl [--seasons ...] [--limit N]
 python collect_data.py youtube-update                 # new Shorts since each channel's last crawl (needs the key)
@@ -92,7 +106,7 @@ python tone_check.py make|label|score                 # hand-label check of comm
 `metrics_test.csv` exist, and fall back to synthetic otherwise.
 
 ## Layout
-- **`config.py`** — seasons and splits, the data cutoff (`LAST_WEEK = {2026: 14}`, applied in
+- **`config.py`** — seasons and splits, the data cutoff (`LAST_WEEK = {2026: 13}` since Dec 15, applied in
   `nflverse_data._regular_season`, so no loader returns later weeks), label thresholds (`SPIKE_THRESHOLD`, `TONE_MARGIN`,
   `MIN_TONED_ITEMS`), clutch settings, `CONTACT_EMAIL`, `REDDIT_MAX_COMMENTS`.
 - **`src/nflverse_data.py`** — cached nflverse loaders.
@@ -154,7 +168,9 @@ python tone_check.py make|label|score                 # hand-label check of comm
   (`audience_split` → `audience_summary.csv`, `audience_agreement.csv`, `audience_effects.csv`;
   Figure 10), Q3 luck (`q3_luck.csv`, Figure 12), pay and pedigree (`pay_pedigree.csv`,
   Figure 13), label checks (`source_agreement.csv`; `reaction_duration*.csv`, Figure 11),
-  betting talk (`betting_summary.csv`, `betting_effects.csv`; no figure yet).
+  betting talk (`betting_summary.csv`, `betting_effects.csv`; no figure yet), judged harsher
+  (`harsher_players.csv`, `harsher_teams.csv`, `harsher_summary.csv`; Figures 14-15; reads
+  `reddit_comments.parquet` itself, about 2 min, skipped on synthetic runs).
 - **`collect_data.py`** — runs the collectors and the two offline steps; checks the YouTube key format.
 - **`src/collect_*.py`** — collectors; see "Data collection" below. In `collect_reddit.py`,
   `game_matchers` (one game's name matchers) and `comment_tones` (each comment-player pair) are
@@ -198,7 +214,7 @@ Everything runs on Owen's desktop
   through **Nov 30 (2026 week 12, 179 games)**.
 - To include later games, delete the `*_2026.parquet` files. Then re-run Reddit for 2026 (only new
   games get collected), refresh Wikipedia and update YouTube (full steps: Next step 3).
-- **Cutoff (decided Dec 12): 2026 week 14** (last game Mon Dec 14; week 15 starts Thu Dec 17).
+- **Cutoff: 2026 week 13** (last game Mon Dec 7; moved from week 14 on Dec 15, see Next step 3).
   `config.LAST_WEEK` drops later weeks from every nflverse loader, so a late download can't add them.
 - The first real-data trial (Dec 2) downloaded play-by-play, snaps, injuries, FTN, PFR and trades.
   The final run reuses those files.
@@ -525,6 +541,28 @@ Everything runs on Owen's desktop
   - Attention (22,732 games): per 10 points +57% (chances), +50% (TD luck), +34% (yards above
     expected). For QBs, yards above expected *lowers* attention (interceptions draw it).
   - Figure 12 shows it per 10 fantasy points.
+- **Judged harsher (Dec 15, FINAL data through 2026 week 13; `analysis.judged_harsher`):**
+  - Method: net tone (3+ toned items, weeks without news) fitted on the pay/pedigree game
+    controls plus season; each player's (team's) mean leftover, shrunk toward 0 by empirical
+    Bayes (tau2/sigma2 by method of moments); F-test of unit dummies; split-half = odd vs. even
+    games in date order.
+  - **Name-matching caveat found here (also affects the label's tone):** only 29% of toned
+    Reddit comments name the player by full name or nickname; the rest match a last name alone.
+    In r/bengals "Brown" is often owner Mike Brown or OL Orlando Brown ("Fuck Orlando Brown"
+    passes the first-name rule because 3+ Capitalized words in a row are kept), which made RB
+    Chase Brown the "harshest-judged player" (−0.35). So the main ranking uses only full-name /
+    nickname comments (`build_matcher(allow_last_name=False)` on the saved first 300 characters)
+    plus YouTube titles; the any-mention version is kept as `*_any_mention` columns and as
+    hollow markers in Figure 14. Correlation between the two: 0.68.
+  - Players (97 with 10+ games; 3,966 games): players differ beyond chance (F-test p < 0.001),
+    true-effect SD 0.17 (15% of leftover variance), odd/even-games r = 0.58. Harshest: Deshaun
+    Watson −0.41, DK Metcalf −0.28, Mark Andrews −0.27, Marvin Harrison Jr. −0.19, Dak Prescott
+    −0.19 (78 games), Mahomes −0.15. Kindest: Matthew Stafford +0.37 (but only +0.06 on any
+    mention: praise uses his full name), Sam Howell +0.26, George Kittle +0.26, Jayden Daniels
+    +0.24, Justin Fields +0.19.
+  - Teams, own subreddit (2,255 games): harshest DAL −0.08, PHI, MIA, KC (contenders); kindest
+    GB +0.08, WAS; odd/even r = 0.46. r/nfl (1,561 games): harshest CLE, DEN, DAL, BAL; kindest
+    HOU, WAS, SEA, NO; odd/even r = 0.45. Team intervals are wide; most overlap 0.
 - **Pay and pedigree (Dec 12, same data; game held fixed: surprise, impact, pre-game expected
   points, result, prime time, home, fame, position):**
   - Tone: a player paid 1 SD more (within position) gets net tone −0.043 (CI −0.055 to −0.031)
@@ -614,12 +652,15 @@ Everything runs on Owen's desktop
    - After any rule change, run `reddit-recount` and `youtube-match`.
    - Never `make --force` once Owen has labels: it picks new rows, so his labels no longer fit them
      (they're moved to `tone_check_labels_old.csv`, not deleted).
-3. **Cutoff decided Dec 12: through 2026 week 14 (Mon Dec 14). Final data grab: Wed Dec 16**,
-   then no more data. Until then: keep tuning. Owen runs these in his own terminals:
+3. **Cutoff moved Dec 15: through 2026 week 13 (Mon Dec 7), so the poster can be done by
+   Wed Dec 16 night.** (Dec 12 plan was week 14 with a Wednesday grab; on Dec 15 week 14 was
+   still incomplete in PFR advstats (2 of 30 teams), ff_opportunity and FTN (Monday's game
+   missing), while week 13 was complete in every table, 14 games.) Final data grab: Dec 15,
+   then no more data. Owen runs these in his own terminals:
    ```powershell
-   Remove-Item data\raw\*_2026.parquet                  # nflverse 2026 re-downloads through week 14
-   python collect_data.py reddit --seasons 2026         # only weeks 13-14 are new (~29 games)
-   python collect_data.py wikipedia --seasons 2026      # articles for players new in weeks 13-14
+   Remove-Item data\raw\*_2026.parquet                  # nflverse 2026 re-downloads; LAST_WEEK keeps through week 13
+   python collect_data.py reddit --seasons 2026         # only week 13 is new (14 games)
+   python collect_data.py wikipedia --seasons 2026      # articles for players new in week 13
    python collect_data.py wikipedia-update              # redirect views + refresh to today (1-2 h)
    $env:YOUTUBE_API_KEY="..."; python collect_data.py youtube-update
    python collect_data.py reddit-recount                # fills the betting columns (Dec 15), offline
@@ -631,13 +672,10 @@ Everything runs on Owen's desktop
      backup folder first. Counts other than betting should come out unchanged.
    - Run Reddit first: it re-downloads the 2026 caches. After that, the Wikipedia pair and
      YouTube can run side by side in two terminals.
-   - Arctic Shift is near real time (checked Dec 12: Thursday's r/nfl thread had comments up to
-     about 13 h before), so Monday's threads are there by Wednesday.
-   - Week 14 gets no YouTube spike (its 7 days aren't over by Wednesday), and Monday's game no
-     Wikipedia spike unless Dec 16's views are published (run the Wikipedia refresh Wednesday
-     evening). This is automatic (see "Unfinished windows").
+   - With the week-13 cutoff, every week-13 window is over by Dec 15 (Wikipedia needs views
+     through Dec 9, YouTube Shorts through Dec 13), so week 13 gets all three spikes.
 4. **Wikipedia:** the refresh mode and redirect fix are written (Dec 12); they run in the
-   Wednesday grab (step 3).
+   final grab (step 3).
 5. **Final run:** `python run_pipeline.py` (full: 20 trials). Pages currently shows the **Dec 7
    trial build** (Owen asked to publish it): complete Reddit and YouTube data with the Dec 7 tone
    rules and matcher, but Wikipedia only through Dec 1 and without the redirect fix. The final
@@ -657,6 +695,12 @@ Everything runs on Owen's desktop
 9. **Class notebook: first version built Dec 12** (see "Class notebook" above). After the final
    run, `notebook/model_table.parquet` is refreshed automatically; then run the notebook top to
    bottom in VS Code and commit it with its outputs and `notebook/figures/`.
+10. **Dec 15 status (poster due Wed Dec 16 night):** final data grab and `run_pipeline.py` /
+   `make_charts.py` / `build_explorer.py --site` done Dec 15 evening on data through 2026 week
+   13 (Reddit 14 new games, Wikipedia through Dec 14 with 2,120 redirects, YouTube +14,064
+   Shorts, recount of all 1,552 games). Then added (not in that run): Figures 14-15 rendered
+   standalone, the verdict label in the notebook. `run_pipeline.py` now also runs
+   `judged_harsher`; a rerun isn't needed for the poster.
 
 ## Conventions
 - **Synthetic outputs are format tests only.** Never report them. Q6 and the impact model use

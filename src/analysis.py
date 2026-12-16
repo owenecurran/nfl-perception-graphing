@@ -10,6 +10,8 @@ Q5  planned snap-count limits: does criticism follow lower totals even when per-
 Q2 by audience (audience_split): his own team's subreddit vs. r/nfl. Does each audience's
     attention and tone follow fantasy surprise, efficiency impact, or the team's result?
 pay_and_pedigree: are highly paid or first-round players judged differently for the same game?
+judged_harsher: which players (and which teams' players, by own fans and by r/nfl) get a harsher
+    or kinder tone than games like theirs usually get?
 betting_talk: how much of the talk about a player is about betting, and does it follow his
     lines (beaten / missed) beyond his fantasy surprise? Is betting talk harsher?
 Label checks (for the report):
@@ -303,6 +305,175 @@ def pay_and_pedigree(df):
     out = pd.DataFrame(rows)
     out.to_csv(config.OUTPUT_DIR / "pay_pedigree.csv", index=False)
     return out
+
+
+HARSH_MIN_GAMES = 10        # games with 3+ toned items a player needs to be ranked
+HARSH_GAME = ("surprise_z + impact_z + expected_ppr + team_win + prime_time + is_home"
+              " + log_baseline_views + C(position) + C(season)")
+HARSH_AUDIENCES = {"own_sub": "own fans (team subreddit)", "rnfl": "r/nfl"}
+
+
+def _shrunk_means(resid, groups):
+    """Each group's mean leftover tone, pulled toward 0 by how little data it has (empirical
+    Bayes): effect = mean x tau2 / (tau2 + sigma2 / n), where tau2 is the spread of the true
+    group effects and sigma2 the game-to-game noise within a group (method of moments).
+    A player with 3 games barely moves from 0; one with 60 keeps most of his mean."""
+    g = resid.groupby(groups)
+    n, m = g.size(), g.mean()
+    sigma2 = float(((resid - groups.map(m)) ** 2).sum() / (len(resid) - len(n)))
+    many = n >= 2
+    tau2 = max(float(m[many].var() - (sigma2 / n[many]).mean()), 1e-9)
+    w = tau2 / (tau2 + sigma2 / n)
+    sd = np.sqrt(w * sigma2 / n)
+    out = pd.DataFrame({"games": n, "mean_leftover": m, "effect": w * m,
+                        "ci_low": w * m - 1.96 * sd, "ci_high": w * m + 1.96 * sd})
+    return out, tau2, sigma2
+
+
+def _split_half(resid, groups, order, min_games):
+    """Correlation of a group's mean leftover in its odd vs. even games (in date order): near 0
+    means the ranking is noise; high means the same players are judged harsher again and again."""
+    d = pd.DataFrame({"r": resid, "g": groups, "o": order}).sort_values(["g", "o"])
+    d["half"] = d.groupby("g").cumcount() % 2
+    h = d.groupby(["g", "half"])["r"].agg(["mean", "size"]).unstack()
+    ok = (h["size"] >= min_games / 2).all(axis=1)
+    return float(h.loc[ok, ("mean", 0)].corr(h.loc[ok, ("mean", 1)])), int(ok.sum())
+
+
+def _full_name_counts(df):
+    """Toned Reddit comments that name the player unambiguously (full name or nickname, never a
+    last name alone, the rule YouTube titles already follow), summed per player-game and
+    audience. A last name alone can mean someone else: in r/bengals "Brown" is often the owner
+    Mike Brown or lineman Orlando Brown, and counting those made RB Chase Brown look like the
+    most criticized player in the league. Uses the saved first 300 characters of each comment,
+    so a name further in is missed. About 29% of toned comments pass (Dec 15 data)."""
+    from src.text_tools import build_matcher
+    path = config.PERCEPTION_DIR / "reddit_comments.parquet"
+    if not path.exists():
+        return None
+    rc = pd.read_parquet(path, columns=["player_id", "game_id", "subreddit", "text", "critical",
+                                        "positive"])
+    rc = rc[rc["critical"].astype(bool) | rc["positive"].astype(bool)]
+    matcher = build_matcher(df[["player_id", "player_display_name"]].drop_duplicates("player_id"),
+                            allow_last_name=False)
+    found, keep = {}, []
+    for pid, text in zip(rc["player_id"], rc["text"]):
+        if text not in found:
+            found[text] = matcher(text)
+        keep.append(pid in found[text])
+    rc = rc[keep]
+    rc = rc.assign(aud=np.where(rc["subreddit"].eq("nfl"), "rnfl", "own_sub"),
+                   critical=rc["critical"].astype(int), positive=rc["positive"].astype(int))
+    out = rc.pivot_table(index=["player_id", "game_id"], columns="aud",
+                         values=["critical", "positive"], aggfunc="sum", fill_value=0)
+    out.columns = [f"full_{aud}_{v}" for v, aud in out.columns]
+    return out
+
+
+def _rank(data, y, unit, order, min_games):
+    """Fit y on the game, then each unit's shrunk mean leftover plus the checks for the summary."""
+    import warnings
+    from statsmodels.stats.anova import anova_lm
+    fit = smf.ols(f"{y} ~ {HARSH_GAME}", data=data).fit()
+    with warnings.catch_warnings():          # unit dummies overlap position/season: expected
+        warnings.simplefilter("ignore")
+        full = smf.ols(f"{y} ~ {HARSH_GAME} + C({unit})", data=data).fit()
+        p_value = float(anova_lm(fit, full)["Pr(>F)"].iloc[1])
+    eff, tau2, sigma2 = _shrunk_means(fit.resid, data[unit])
+    r_half, n_half = _split_half(fit.resid, data[unit], order.loc[data.index], 2 * min_games)
+    stats = {"player_games": int(fit.nobs), "units": len(eff),
+             "ranked": int((eff["games"] >= min_games).sum()), "sd_true_effects": np.sqrt(tau2),
+             "sd_game_noise": np.sqrt(sigma2), "share_of_leftover_variance": tau2 / (tau2 + sigma2),
+             "f_test_p": p_value, "split_half_r": r_half, "split_half_units": n_half}
+    return eff, stats
+
+
+def judged_harsher(df):
+    """Who gets a harsher or kinder tone than games like theirs usually get? Net tone (3+ toned
+    items) is fitted on the game: fantasy surprise, efficiency impact, pre-game expected points,
+    result, prime time, home, his usual Wikipedia views (fame), position and season (the same
+    game controls as pay_and_pedigree, plus season). Weeks without news. What the game doesn't
+    explain is averaged per player (or team), shrunk toward 0 for small samples.
+
+    Main version: only comments that name him by full name or nickname (_full_name_counts) plus
+    YouTube titles (which already need a full name). The label's counts, which also take a last
+    name alone, are kept as a comparison (`*_any_mention` columns): a player who ranks high there
+    but not here is probably a name mix-up.
+
+    harsher_players.csv  players with HARSH_MIN_GAMES+ toned games: effect (net tone vs. games
+                         like his, -1..+1 scale; negative = judged harsher), 95% interval, raw
+                         mean net tone, games, win share
+    harsher_teams.csv    the same per team (the player's team that game) and audience: his own
+                         team's subreddit (how harsh each fan base is on its own players) and
+                         r/nfl (how the league-wide sub treats each team's players)
+    harsher_summary.csv  per ranking: spread of the true effects (SD), share of the leftover
+                         variance they explain, F-test that the units differ at all (unit
+                         dummies vs. none), and the odd/even-games split-half correlation"""
+    need = ["surprise_z", "impact_z", "expected_ppr", "team_win", "prime_time", "is_home",
+            "log_baseline_views"]
+    base = df[df["news_flag"] == 0].dropna(subset=need).copy()
+    order = base["season"] * 100 + base["week"]
+    full = _full_name_counts(df)
+    if full is None:
+        print("  judged harsher skipped: no reddit_comments.parquet")
+        return None
+    base = base.join(full, on=["player_id", "game_id"])
+    for aud in HARSH_AUDIENCES:
+        for v in ("critical", "positive"):
+            base[f"full_{aud}_{v}"] = base.get(f"full_{aud}_{v}", 0)
+            base[f"full_{aud}_{v}"] = base[f"full_{aud}_{v}"].fillna(0)
+
+    def tone_sample(pos, crit):
+        toned = pos + crit
+        keep = toned >= config.MIN_TONED_ITEMS
+        return base[keep].assign(y=((pos - crit) / toned)[keep])
+
+    yt_c, yt_p = base["yt_critical"].fillna(0), base["yt_positive"].fillna(0)
+    versions = {   # (ranking, audience, matching) -> sample with y = net tone
+        ("players", "all comments and titles", "full"): tone_sample(
+            base["full_own_sub_positive"] + base["full_rnfl_positive"] + yt_p,
+            base["full_own_sub_critical"] + base["full_rnfl_critical"] + yt_c),
+        ("players", "all comments and titles", "any"): tone_sample(base["n_positive"],
+                                                                  base["n_critical"])}
+    for aud, name in HARSH_AUDIENCES.items():
+        versions["teams", name, "full"] = tone_sample(base[f"full_{aud}_positive"],
+                                                      base[f"full_{aud}_critical"])
+        if f"{aud}_positive" in base:
+            versions["teams", name, "any"] = tone_sample(base[f"{aud}_positive"],
+                                                         base[f"{aud}_critical"])
+
+    effects, summary = {}, []
+    for (who, audience, matching), data in versions.items():
+        unit = "player_id" if who == "players" else "team"
+        min_games = HARSH_MIN_GAMES if who == "players" else 20
+        eff, stats = _rank(data, "y", unit, order, min_games)
+        if matching == "full":
+            info = data.sort_values(["season", "week"]).groupby(unit).agg(
+                **({"player": ("player_display_name", "last"), "position": ("position", "last"),
+                    "team": ("team", "last")} if who == "players" else {}),
+                mean_net_tone=("y", "mean"), win_share=("team_win", "mean"))
+            eff = eff.join(info)
+        effects[who, audience, matching] = eff
+        summary.append({"ranking": who, "audience": audience,
+                        "matching": "full name or nickname" if matching == "full"
+                        else "any mention (incl. last name alone)", **stats})
+
+    def with_any(who, audience):
+        main = effects[who, audience, "full"]
+        any_ = effects.get((who, audience, "any"))
+        if any_ is not None:
+            main = main.join(any_[["effect", "games"]].add_suffix("_any_mention"))
+        return main
+
+    players = with_any("players", "all comments and titles")
+    players = players[players["games"] >= HARSH_MIN_GAMES].sort_values("effect").reset_index()
+    teams = pd.concat([with_any("teams", name).assign(audience=name).reset_index()
+                       for name in HARSH_AUDIENCES.values()], ignore_index=True)
+    summary = pd.DataFrame(summary)
+    players.to_csv(config.OUTPUT_DIR / "harsher_players.csv", index=False)
+    teams.to_csv(config.OUTPUT_DIR / "harsher_teams.csv", index=False)
+    summary.to_csv(config.OUTPUT_DIR / "harsher_summary.csv", index=False)
+    return players, teams, summary
 
 
 BET_DRIVERS = {"props_beat": "+1 line beaten", "props_missed": "+1 line missed",

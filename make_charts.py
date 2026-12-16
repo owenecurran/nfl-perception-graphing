@@ -536,3 +536,98 @@ else:
              fontsize=8, color=INK_2)
     fig.tight_layout()
     finish(fig, "fig13_pay_pedigree")
+
+# %% Figures 14-15 - who is judged harsher (or kinder) than games like theirs?
+harsh_p, harsh_t, harsh_s = load("harsher_players"), load("harsher_teams"), load("harsher_summary")
+if harsh_p is None and not USE_SYNTHETIC:
+    from src import analysis
+    _old_out = config.OUTPUT_DIR
+    config.OUTPUT_DIR = RUN
+    _res = analysis.judged_harsher(pd.read_parquet(LABELED))
+    config.OUTPUT_DIR = _old_out
+    if _res is not None:
+        harsh_p, harsh_t, harsh_s = _res
+if harsh_p is None:
+    print("Figures 14-15 skipped: no harsher_*.csv (needs real data: run run_pipeline.py)")
+else:
+    HOLD = ("Holding fixed: fantasy surprise, efficiency impact, pre-game expected points, result, "
+            "prime time, home, his usual Wikipedia views, position, season. Weeks without news.")
+    s_main = harsh_s[(harsh_s["ranking"] == "players") & (harsh_s["matching"] == "full name or nickname")].iloc[0]
+
+    # Figure 14: the 10 harshest and 10 kindest players
+    n_side = 10
+    top = pd.concat([harsh_p.head(n_side), harsh_p.tail(n_side)])
+    rows = list(top.itertuples())
+    ys = [len(rows) - i + (1 if i < n_side else 0) for i in range(len(rows))]   # gap between the halves
+    fig, ax = plt.subplots(figsize=(8, 7.4))
+    span = np.r_[top["ci_low"], top["ci_high"], top["effect_any_mention"].dropna()]
+    pad = 0.02 * (span.max() - span.min())
+    for y, r in zip(ys, rows):
+        color = UNFAV if r.effect < 0 else FAV
+        ax.plot([r.ci_low, r.ci_high], [y, y], color=INK, lw=1.2, solid_capstyle="round", zorder=2)
+        if pd.notna(r.effect_any_mention):
+            ax.scatter(r.effect_any_mention, y, s=34, facecolor="white", edgecolor=INK_2, lw=1.1, zorder=3)
+        ax.scatter(r.effect, y, s=58, color=color, edgecolor="white", lw=1.5, zorder=4)
+        ax.text(r.ci_high + pad if r.effect >= 0 else r.ci_low - pad, y, f"{r.effect:+.2f}", va="center",
+                ha="left" if r.effect >= 0 else "right", fontsize=8.5, color=INK)
+    ax.axvline(0, color=AXIS, lw=1)
+    ax.set_yticks(ys, [f"{r.player} ({r.position}, {int(r.games)} games)" for r in rows])
+    ax.set_ylim(min(ys) - 0.8, max(ys) + 0.8)
+    ax.set_xlim(span.min() - 0.12 * (span.max() - span.min()), span.max() + 0.12 * (span.max() - span.min()))
+    ax.grid(axis="y", visible=False)
+    ax.set_xlabel("Net tone vs. games like his (scale -1 to +1; below 0 = judged harsher)")
+    ax.text(span.min() - 0.11 * (span.max() - span.min()), max(ys) + 0.55, "Judged harsher",
+            fontsize=9, color=UNFAV, fontweight="semibold", va="bottom")
+    ax.text(span.min() - 0.11 * (span.max() - span.min()), ys[n_side] + 0.55, "Judged kinder",
+            fontsize=9, color=FAV, fontweight="semibold", va="bottom")
+    ax.scatter([], [], s=58, color=INK_2, edgecolor="white", label="Comments naming him in full or by\n"
+               "nickname, + YouTube titles (95% interval)")
+    ax.scatter([], [], s=34, facecolor="white", edgecolor=INK_2, lw=1.1, label="Any mention, incl. last name alone")
+    ax.legend(loc="upper right", fontsize=8.5, borderaxespad=0.2)
+    fig.suptitle("Who is judged harsher for the same game?", x=0.02, ha="left",
+                 fontweight="semibold", fontsize=12)
+    fig.text(0.02, -0.1, "Holding fixed: fantasy surprise, efficiency impact, pre-game expected points, result, "
+             "prime time, home,\nhis usual Wikipedia views, position, season. Weeks without news. What the game doesn't "
+             "explain is\naveraged per player and shrunk toward 0 for small samples. "
+             f"{int(s_main['ranked'])} players with 10+ games of 3+ toned items.\nPlayers differ beyond chance "
+             f"(F-test p < 0.001), and the same players come out harsh or kind in their odd\nand even games "
+             f"(r = {s_main['split_half_r']:.2f}). A last name alone can mean someone else (in r/bengals \"Brown\" is "
+             "often\nthe owner), so the main dots count only full names and nicknames.",
+             fontsize=8, color=INK_2)
+    fig.tight_layout()
+    finish(fig, "fig14_judged_harsher_players")
+
+    # Figure 15: team fan bases (own subreddit) and r/nfl, teams sorted by their own fans
+    auds = [("own fans (team subreddit)", "Own fans (team subreddit)", SERIES[0]), ("r/nfl", "r/nfl", SERIES[1])]
+    t = harsh_t.set_index(["audience", "team"])
+    order = t.loc[auds[0][0]].sort_values("effect").index.tolist()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 8.2), sharey=True, sharex=True)
+    span = t[["ci_low", "ci_high"]].to_numpy()
+    pad = 0.02 * (span.max() - span.min())
+    for ax, (aud, title, color) in zip(axes, auds):
+        for i, team in enumerate(order):
+            y = len(order) - 1 - i                           # harshest own fans on top
+            if (aud, team) not in t.index:
+                continue
+            r = t.loc[(aud, team)]
+            ax.plot([r["ci_low"], r["ci_high"]], [y, y], color=INK, lw=1.0, solid_capstyle="round", zorder=2)
+            ax.scatter(r["effect"], y, s=40, color=color, edgecolor="white", lw=1.2, zorder=3)
+        ax.axvline(0, color=AXIS, lw=1)
+        ax.set_yticks(range(len(order)), order[::-1])
+        ax.set_ylim(-0.8, len(order) - 0.2)
+        ax.grid(axis="y", visible=False)
+        ax.set_xlabel("Net tone vs. games like his")
+        n_games = t.loc[aud, "games"]
+        ax.set_title(f"{title}\n{int(n_games.min())}-{int(n_games.max())} games per team", fontsize=10.5)
+    ax.set_xlim(span.min() - 0.05 * (span.max() - span.min()), span.max() + 0.05 * (span.max() - span.min()))
+    fig.suptitle("How harsh is each fan base on its players, for the same game?", x=0.02, ha="left",
+                 fontweight="semibold", fontsize=12)
+    s_own = harsh_s[(harsh_s["audience"] == auds[0][0]) & (harsh_s["matching"] == "full name or nickname")].iloc[0]
+    s_nfl = harsh_s[(harsh_s["audience"] == auds[1][0]) & (harsh_s["matching"] == "full name or nickname")].iloc[0]
+    fig.text(0.02, -0.06, f"Left: comments about a team's players in its own subreddit. Right: comments about that "
+             "team's players in r/nfl. Teams sorted by the left panel; below 0 = harsher.\n"
+             f"{HOLD} Only comments naming the player in full or by nickname.\nShrunk toward 0 for small samples; "
+             f"lines: 95% intervals. Odd/even-games agreement: own fans r = {s_own['split_half_r']:.2f}, "
+             f"r/nfl r = {s_nfl['split_half_r']:.2f}.", fontsize=8, color=INK_2)
+    fig.tight_layout()
+    finish(fig, "fig15_judged_harsher_teams")

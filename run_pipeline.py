@@ -89,6 +89,9 @@ def main():
     pay = analysis.pay_and_pedigree(pg)
     if pay is not None:
         print(pay.round(3).to_string(index=False))
+    harsh = None if args.synthetic else analysis.judged_harsher(pg)   # reads the real comment file
+    if harsh is not None:
+        print(harsh[2].round(3).to_string(index=False))
     bets = analysis.betting_talk(pg)
     if bets is not None:
         print(bets[0][bets[0]["group"].isin(["all games", "his lines", "label"])]
