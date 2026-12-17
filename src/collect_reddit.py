@@ -15,6 +15,12 @@ Outputs:
                                            game_id, subreddit, thread_id, comment_id, created_utc,
                                            score, text (first 300 characters), critical, positive,
                                            offfield, betting, url. Usernames are not kept.
+  data/perception/reddit_named.parquet     EVERY comment that names a player, toned or not
+                                           (one row per comment and player named): player_id,
+                                           game_id, subreddit, thread_id, comment_id,
+                                           created_utc, score, tone_score, critical, positive.
+                                           No text. For the explorer's "every time he was
+                                           named" list; the label still uses reddit_mentions.
   data/perception/reddit_threads.parquet   game_id, subreddit, thread_id, thread_title,
                                            n_comments (downloaded; labels.py treats a thread
                                            with almost none as missing)
@@ -195,8 +201,9 @@ def count_mentions(comments, matcher, other_names=(), context_matcher=None, cont
     betting terms anywhere in the comment, and how many of those are critical / positive toward
     him. Counts: [mentions, critical, positive, offfield, betting, betting_critical,
     betting_positive]. Betting is for analysis only; the label never uses it.
-    Also returns the toned comments themselves, so each label can be traced back to its posts."""
-    counts, items, bet_cache = {}, [], {}
+    Also returns the toned comments themselves, so each label can be traced back to its posts,
+    and every mention (toned or not, no text) for the explorer's full list."""
+    counts, items, named, bet_cache = {}, [], [], {}
     for c, _, _, pid, crit, pos, off, tone_score in comment_tones(
             comments, matcher, other_names, context_matcher, context_ids):
         key = id(c)                          # a comment naming two players is checked once
@@ -211,13 +218,16 @@ def count_mentions(comments, matcher, other_names=(), context_matcher=None, cont
         row[4] += bet
         row[5] += bet and crit
         row[6] += bet and pos
+        named.append({"player_id": pid, "comment_id": c.get("id"), "created_utc": c.get("created_utc"),
+                      "score": c.get("score"), "tone_score": round(tone_score, 3),
+                      "critical": crit, "positive": pos})
         if crit or pos or off or bet:
             items.append({"player_id": pid, "comment_id": c.get("id"),
                           "created_utc": c.get("created_utc"), "score": c.get("score"),
                           "text": c.get("body", "")[:300], "critical": crit, "positive": pos,
                           "offfield": off, "betting": bet, "tone_score": round(tone_score, 3),
                           "url": _permalink(c)})
-    return counts, items
+    return counts, items, named
 
 
 def game_matchers(game, roster, others=None):
@@ -263,8 +273,10 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
     out_path = config.PERCEPTION_DIR / "reddit_mentions.parquet"
     text_path = config.PERCEPTION_DIR / "reddit_comments.parquet"
     threads_path = config.PERCEPTION_DIR / "reddit_threads.parquet"
+    named_path = config.PERCEPTION_DIR / "reddit_named.parquet"
     done = pd.read_parquet(out_path) if out_path.exists() else pd.DataFrame(columns=["game_id"])
     done_text = pd.read_parquet(text_path) if text_path.exists() else pd.DataFrame(columns=["game_id"])
+    done_named = pd.read_parquet(named_path) if named_path.exists() else pd.DataFrame(columns=["game_id"])
     saved_threads = (pd.read_parquet(threads_path) if threads_path.exists()
                      else pd.DataFrame(columns=THREAD_COLS)).reindex(columns=THREAD_COLS)
     games = schedules if seasons is None else schedules[schedules["season"].isin(seasons)]
@@ -281,7 +293,7 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                    for k, d in saved_threads.groupby(["game_id", "subreddit"])}
     if limit:
         games = games.head(limit)                   # quick test on a few games
-    rows, texts, found = [], [], []
+    rows, texts, found, named = [], [], [], []
     replaced = set()                                # games redone this run: their old rows go
 
     def save():
@@ -289,6 +301,8 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                   ignore_index=True).to_parquet(out_path, index=False)
         pd.concat([done_text[~done_text["game_id"].isin(replaced)], pd.DataFrame(texts)],
                   ignore_index=True).to_parquet(text_path, index=False)
+        pd.concat([done_named[~done_named["game_id"].isin(replaced)], pd.DataFrame(named)],
+                  ignore_index=True).to_parquet(named_path, index=False)
         pd.concat([saved_threads[~saved_threads["game_id"].isin(replaced)],
                    pd.DataFrame(found, columns=THREAD_COLS)], ignore_index=True) \
           .drop_duplicates(["game_id", "subreddit", "thread_id"], keep="last") \
@@ -297,7 +311,7 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
     def do_game(game, roster):
         """Rows for one game. ok=False if a thread search or download failed: then nothing is
         saved for the game, so it is retried (at the end of this run, and on any re-run)."""
-        g_rows, g_texts, g_found, ok = [], [], [], True
+        g_rows, g_texts, g_found, g_named, ok = [], [], [], [], True
         kickoff = kickoff_utc(game)
         subs, opponents, coach_names = game_matchers(game, roster, others_by_game.get(game["game_id"]))
         for sub, matcher in subs.items():
@@ -325,7 +339,7 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                     continue
                 g_found.append({"game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"],
                                 "thread_title": t.get("title", ""), "n_comments": len(comments)})
-                counts, items = count_mentions(
+                counts, items, all_named = count_mentions(
                     comments, matcher, coach_names,
                     context_matcher=subs["nfl"] if sub in opponents else None,
                     context_ids=opponents.get(sub, frozenset()))
@@ -336,14 +350,17 @@ def collect(schedules, rosters_by_game, seasons=None, limit=None, recount=False,
                            for pid, c in counts.items()]
                 g_texts += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
                             for it in items]
-        return g_rows, g_texts, g_found, ok
+                g_named += [{**it, "game_id": game["game_id"], "subreddit": sub, "thread_id": t["id"]}
+                            for it in all_named]
+        return g_rows, g_texts, g_found, g_named, ok
 
     def keep(game, result):
-        g_rows, g_texts, g_found, ok = result
+        g_rows, g_texts, g_found, g_named, ok = result
         if ok:
             rows.extend(g_rows)
             texts.extend(g_texts)
             found.extend(g_found)
+            named.extend(g_named)
             replaced.add(game["game_id"])
         return ok
 

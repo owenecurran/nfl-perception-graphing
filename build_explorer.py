@@ -7,12 +7,16 @@
 Pick a season, search for a player, drag to pan, Ctrl+scroll (or pinch, or the +/- buttons) to
 zoom, hover for details, click a dot or a table row to see that player's games. Click a game
 to see his lines for it (over/under, biggest swing highlighted), the spread and total, and the
-posts and videos behind its reaction label. On a phone: tap a dot, pinch with two fingers to
-zoom and pan (one finger scrolls the page). Everything is embedded in the one file (no server,
-no internet needed), so you can also send the file to someone.
+posts and videos behind its reaction label, and every comment and Short that named him (toned
+or not). On a phone: tap a dot, pinch with two fingers to zoom and pan (one finger scrolls the
+page). Everything is embedded in the one file (no server, no internet needed), so you can also
+send the file to someone, except the full lists of comments and Shorts naming each player: those
+are one small file per player in named/ next to the page, loaded when a list is opened (send the
+folder with it).
 """
 import json
 import sys
+import time
 import webbrowser
 
 import pandas as pd
@@ -24,6 +28,7 @@ USE_SYNTHETIC = None        # None = real labels if they exist, else the synthet
 EVIDENCE_PER_GAME = 5       # posts/videos shown per favorable or unfavorable game
 EVIDENCE_CHARS = 180        # text kept per item (the full text is in evidence.parquet)
 KEY_PLAYS_PER_GAME = 6
+NAMED_DIR = "named"         # next to the page: named/<player_id>.js, every comment and Short naming him
 KEY_PLAY_ORDER = ["Game-winning TD", "On the game-winning field-goal drive",
                   "Lost fumble", "Interception off his hands", "Interception thrown",
                   "Interception off his receiver's hands (not charged to him)",
@@ -118,6 +123,74 @@ def _evidence(df, synthetic):
     return ev.groupby(["player_id", "game_id"]).head(EVIDENCE_PER_GAME)
 
 
+def _named(df, threads, gid_index):
+    """Every Reddit comment and YouTube Short that named each player in each game, toned or not
+    (Reddit: data/perception/reddit_named.parquet, written by reddit-recount; YouTube: his tags
+    in youtube_videos.parquet within YT_WINDOW_DAYS of game day, as in the label).
+    Returns ({player_id: {game index: [[source index, tone (1 positive, -1 critical, 0 none),
+    tone score x 100, comment or video id, thread index in gameMeta (Reddit) or -1, points or
+    views], ...]}}, source names). Reddit comments first (most points first), then Shorts (most
+    views first): points and views aren't on one scale. Ids and numbers only, no text."""
+    parts = []
+    path = config.PERCEPTION_DIR / "reddit_named.parquet"
+    if path.exists():
+        rn = pd.read_parquet(path)
+        parts.append(pd.DataFrame({"player_id": rn["player_id"], "game_id": rn["game_id"],
+                                   "source": "r/" + rn["subreddit"], "id": rn["comment_id"],
+                                   "thread": rn["thread_id"], "eng": rn["score"],
+                                   "critical": rn["critical"], "positive": rn["positive"],
+                                   "tone_score": rn["tone_score"]}))
+    else:
+        print("  no reddit_named.parquet yet: run  python collect_data.py reddit-recount  "
+              "to list every Reddit comment naming a player")
+    yt_path = config.PERCEPTION_DIR / "youtube_videos.parquet"
+    if yt_path.exists():
+        yt = pd.read_parquet(yt_path, columns=["video_id", "published_at", "views", "player_id",
+                                               "critical", "positive", "tone_score"])
+        day = pd.to_datetime(yt["published_at"], utc=True).dt.tz_localize(None).dt.normalize()
+        # published on day d counts for a game on d-6 ... d (the label's window), so join on those dates
+        cand = pd.concat([yt.assign(game_date=(day - pd.Timedelta(days=k)).astype(df["game_date"].dtype))
+                          for k in range(config.YT_WINDOW_DAYS)], ignore_index=True)
+        m = cand.merge(df[["player_id", "game_id", "game_date"]], on=["player_id", "game_date"])
+        parts.append(pd.DataFrame({"player_id": m["player_id"], "game_id": m["game_id"],
+                                   "source": "YouTube Short", "id": m["video_id"], "thread": None,
+                                   "eng": m["views"], "critical": m["critical"],
+                                   "positive": m["positive"], "tone_score": m["tone_score"]}))
+    if not parts:
+        return {}, []
+    nm = pd.concat(parts, ignore_index=True)
+    nm = nm[nm["game_id"].isin(gid_index)]
+    sources = sorted(nm["source"].unique().tolist())
+    src_index = {s_: i for i, s_ in enumerate(sources)}
+    thread_index = {(g, t[1]): i for g, ts in threads.items() for i, t in enumerate(ts)}
+    nm = (nm.assign(is_yt=nm["source"] == "YouTube Short")
+            .sort_values(["is_yt", "eng"], ascending=[True, False], na_position="last"))
+    out = {}
+    for (pid, gid), g in nm.groupby(["player_id", "game_id"], sort=False):
+        out.setdefault(pid, {})[gid_index[gid]] = [
+            [src_index[s_], 1 if pos else -1 if crit else 0,
+             None if pd.isna(ts) else int(round(ts * 100)), i,
+             -1 if t is None or pd.isna(t) else thread_index.get((gid, t), t),
+             None if pd.isna(e) else int(e)]
+            for s_, pos, crit, ts, i, t, e in zip(g["source"], g["positive"], g["critical"],
+                                                 g["tone_score"], g["id"], g["thread"], g["eng"])]
+    return out, sources
+
+
+def _write_named(named, folder):
+    """named/<player_id>.js for each player: NAMED("<player_id>", {game index: [...]}). A script,
+    not JSON, so the page can load it from disk too (file:// pages can't fetch JSON)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.js"):
+        old.unlink()
+    total = 0
+    for pid, by_game in named.items():
+        text = f"NAMED({json.dumps(pid)},{json.dumps(by_game, separators=(',', ':'))});\n"
+        (folder / f"{pid}.js").write_text(text, encoding="utf-8")
+        total += len(text.encode("utf-8"))
+    print(f"Wrote {len(named)} files to {folder} ({total / 1e6:.1f} MB): every comment and Short naming each player")
+
+
 def build(site=False, keep_text=False):
     synthetic = USE_SYNTHETIC
     if synthetic is None:
@@ -156,10 +229,12 @@ def build(site=False, keep_text=False):
     key_plays = _key_plays(df)
     players = (df.drop_duplicates("player_id").set_index("player_id")[["player_display_name", "position"]])
     pid_index = {pid: i for i, pid in enumerate(players.index)}
-    player_list = [[n, p, _clean_id(ids["pfr_id"].get(pid)), _clean_id(ids["espn_id"].get(pid)), wiki.get(pid)]
+    player_list = [[n, p, _clean_id(ids["pfr_id"].get(pid)), _clean_id(ids["espn_id"].get(pid)), wiki.get(pid), pid]
                    for pid, n, p in zip(players.index, players["player_display_name"], players["position"])]
     game_ids = sorted(df["game_id"].unique())
     gid_index = {g: i for i, g in enumerate(game_ids)}
+    print("Listing every comment and Short that named each player ...")
+    named, named_sources = ({}, []) if synthetic else _named(df, threads, gid_index)
     game_list = []
     for g in game_ids:
         row = sched.loc[g] if g in sched.index else None
@@ -188,23 +263,28 @@ def build(site=False, keep_text=False):
                            getattr(t, "gw_score_type", None) if isinstance(getattr(t, "gw_score_type", None), str) else None,
                            None if pd.isna(getattr(t, "clutch_drops", float("nan"))) else int(t.clutch_drops)]
                           if (getattr(t, "gw_drive", 0) or 0) or (getattr(t, "clutch_drops", 0) or 0) > 0 else 0),
-                         _turnover_summary(t)])
+                         _turnover_summary(t),
+                         len(named.get(t.player_id, {}).get(gid_index[t.game_id], []))])
         games[int(season)] = rows
 
     payload = {"players": player_list, "games": games, "gameMeta": game_list, "synthetic": bool(synthetic),
                "markets": [[k, v[0], k in prop_lines.LOWER_IS_BETTER] for k, v in prop_lines.MARKETS.items()],
                "sources": sources, "spikeThreshold": config.SPIKE_THRESHOLD,
                "minToned": config.MIN_TONED_ITEMS, "toneMargin": config.TONE_MARGIN,
-               "sportsbookLines": bool((long["line_source"] == "sportsbook").any()), "site": bool(site)}
+               "sportsbookLines": bool((long["line_source"] == "sportsbook").any()), "site": bool(site),
+               "namedSources": named_sources, "namedDir": NAMED_DIR, "build": time.strftime("%Y%m%d%H%M%S"),
+               "commentCut": config.COMMENT_TONE_CUT, "ytDays": config.YT_WINDOW_DAYS}
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     html = TEMPLATE.replace("__DATA__", data)
     out = run_dir / "player_explorer.html"
     out.write_text(html, encoding="utf-8")
     print(f"Wrote {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    _write_named(named, run_dir / NAMED_DIR)
     if site:
         site_dir = config.ROOT / "docs"          # GitHub Pages: Settings -> Pages -> main branch, /docs
         site_dir.mkdir(exist_ok=True)
         (site_dir / "index.html").write_text(html, encoding="utf-8")
+        _write_named(named, site_dir / NAMED_DIR)
         (site_dir / ".nojekyll").write_text("", encoding="utf-8")   # serve the file as-is, no Jekyll build
         print(f"Wrote {site_dir / 'index.html'}: commit and push it, and GitHub Pages serves it (see README).")
         if synthetic:
@@ -332,6 +412,13 @@ tr.selected { background: var(--grid); font-weight: 600; }
 .ev .src { color: var(--text-secondary); margin-left: 6px; }
 .ev .txt { margin-top: 3px; }
 .ev a { color: var(--accent); }
+.named-filter { margin: 2px 0 6px; flex-wrap: wrap; }
+.named-filter button { font-size: 12px; padding: 4px 8px; }
+.ev.nm { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; padding: 4px 0; }
+.ev.nm .src { margin-left: 0; }
+.ev.nm a { margin-left: auto; }
+.named-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.named-actions button { font-size: 12px; padding: 4px 8px; }
 .small { font-size: 11px; color: var(--text-secondary); margin-top: 6px; }
 .filters2 { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: -4px 0 4px; font-size: 13px; }
 .filters2 > span.lead { color: var(--text-secondary); font-weight: 600; }
@@ -484,7 +571,7 @@ tr.selected { background: var(--grid); font-weight: 600; }
   const tip = document.getElementById("tip");
   const state = { season: null, view: "season", positions: new Set(POSITIONS), minGames: 6,
                   selected: null, filter: "", sortKey: "z", sortDir: -1, points: [], domain: null,
-                  colorBy: "reaction", openWeek: null, autoZoomed: false,
+                  colorBy: "reaction", openWeek: null, autoZoomed: false, named: null,
                   filters: { eff: "", fav: "", lines: "", fant: "" } };
   if (DATA.synthetic) document.getElementById("banner").hidden = false;
 
@@ -513,7 +600,8 @@ tr.selected { background: var(--grid); font-weight: 600; }
     const beat = props ? props.filter(p => p[3] > 0).length : null, missed = props ? props.filter(p => p[3] < 0).length : null;
     return { pid: r[0], week: r[1], team: r[2], opp: r[3], ppr: r[4], exp: r[5], z: r[6], impact: r[7], label: r[8],
       newsFlag: r[9], snap: r[10], props, gl: r[12], tone: r[13], ev: r[14] || null,
-      meta: DATA.gameMeta[r[15]], news: r[16] || null, keys: r[17] || null, clutch: r[18] || null, tov: r[19] || null,
+      meta: DATA.gameMeta[r[15]], gi: r[15], news: r[16] || null, keys: r[17] || null, clutch: r[18] || null, tov: r[19] || null,
+      named: r[20] || 0,
       beat, nLines: props ? props.length : 0, netBeat: props ? beat - missed : null, ...score(r[12]) }; });
   function score(gl) {      // team score, opponent score and W/L from the margin and total points
     const [, margin, , pts] = gl || [];
@@ -914,6 +1002,73 @@ tr.selected { background: var(--grid); font-weight: 600; }
   const lineTxt = v => Number.isInteger(v) ? String(v) : v.toFixed(1);
   const sec = (box, text) => box.appendChild(el("div", { class: "sec" }, text));
 
+  // ---------- every comment and Short that named a player (named/<player_id>.js, loaded on first use)
+  const NAMED_SOURCES = DATA.namedSources || [], NAMED_PAGE = 100;
+  const namedData = new Map(), namedWaiting = new Map();
+  window.NAMED = (pid, d) => { namedData.set(pid, d); const w = namedWaiting.get(pid) || []; namedWaiting.delete(pid); w.forEach(f => f(d)); };
+  function loadNamed(pid, done) {
+    if (namedData.has(pid)) return done(namedData.get(pid));
+    if (namedWaiting.has(pid)) { namedWaiting.get(pid).push(done); return; }
+    namedWaiting.set(pid, [done]);
+    const s = el("script", { src: `${DATA.namedDir}/${encodeURIComponent(pid)}.js?v=${DATA.build}` });
+    s.onerror = () => { const w = namedWaiting.get(pid) || []; namedWaiting.delete(pid); s.remove(); w.forEach(f => f(null)); };
+    document.head.appendChild(s);
+  }
+  const TONE_FILTERS = [["all", "All"], ["1", "\u25b2 Positive"], ["-1", "\u25bc Critical"], ["0", "No clear tone"]];
+  function namedList(g, wrap, st) {
+    wrap.replaceChildren(el("div", { class: "small" }, "Loading the list\u2026"));
+    loadNamed(PLAYERS[g.pid][5], d => {
+      wrap.replaceChildren();
+      const items = d && d[g.gi];
+      if (!items) {
+        wrap.appendChild(el("div", { class: "small" }, `Couldn't load the list (${DATA.namedDir}/${PLAYERS[g.pid][5]}.js). ` +
+          "Opened from your disk? Keep the named folder next to the page."));
+        return;
+      }
+      const counts = { all: items.length, "1": 0, "-1": 0, "0": 0 };
+      items.forEach(it => counts[String(it[1])]++);
+      const seg = el("div", { class: "seg named-filter", role: "group", "aria-label": "Show by tone" });
+      for (const [k, label] of TONE_FILTERS) {
+        const b = el("button", { type: "button", "aria-pressed": String(st.filter === k) }, `${label} (${counts[k]})`);
+        b.addEventListener("click", e => { e.stopPropagation(); st.filter = k; st.shown = NAMED_PAGE; namedList(g, wrap, st); });
+        seg.appendChild(b);
+      }
+      wrap.appendChild(seg);
+      const threads = (g.meta && g.meta[4]) || [];
+      const list = st.filter === "all" ? items : items.filter(it => String(it[1]) === st.filter);
+      for (const [si, tone, ts, id, ti, eng] of list.slice(0, st.shown)) {
+        const src = NAMED_SOURCES[si] || "", yt = src.startsWith("YouTube");
+        const it = el("div", { class: "ev nm" });
+        it.appendChild(chip(tone > 0 ? "\u25b2 Positive" : tone < 0 ? "\u25bc Critical" : "No clear tone", tone > 0 ? "good" : tone < 0 ? "bad" : "flat"));
+        it.appendChild(el("span", { class: "src" }, [src, eng != null ? compact(eng) + (yt ? " views" : " points") : "",
+          ts != null ? "tone " + fmt(ts / 100) : ""].filter(Boolean).join(" \u00b7 ")));
+        const tid = typeof ti === "string" ? ti : (threads[ti] || [])[1];
+        const url = yt ? `https://www.youtube.com/shorts/${id}`
+                       : tid ? `https://www.reddit.com/r/${src.slice(2)}/comments/${tid}/_/${id}/` : null;
+        if (url) it.appendChild(el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, yt ? "Open the Short" : "Open the comment"));
+        wrap.appendChild(it);
+      }
+      const actions = el("div", { class: "named-actions" });
+      if (list.length > st.shown) {
+        const more = el("button", { type: "button" }, `Show ${Math.min(NAMED_PAGE, list.length - st.shown)} more (${list.length - st.shown} left)`);
+        more.addEventListener("click", e => { e.stopPropagation(); st.shown += NAMED_PAGE; namedList(g, wrap, st); });
+        actions.appendChild(more);
+      }
+      const hide = el("button", { type: "button" }, "Hide the list");
+      hide.addEventListener("click", e => { e.stopPropagation(); state.named = null; renderPanel(); });
+      actions.appendChild(hide);
+      wrap.appendChild(actions);
+      const counted = g.tone ? g.tone[0] : null;
+      wrap.appendChild(el("div", { class: "small" },
+        `Every Reddit post-game comment and YouTube Short (within ${DATA.ytDays} days) that named him: Reddit first, most points first, then Shorts, most views first. ` +
+        "Tone is the comment's or title's score toward him, from \u22121 to +1; " +
+        `\u00b1${DATA.commentCut} or beyond counts as positive or critical, anything in between has no clear tone. ` +
+        (counted != null && counted !== items.length
+          ? `The label counted ${counted} of these ${items.length}: a game's Reddit comments are left out of its label when one of its post-game threads was missing or nearly empty.`
+          : "")));
+    });
+  }
+
   function gameDetail(g) {
     const box = el("div", { class: "detail-box" });
     const P = PLAYERS[g.pid];
@@ -1032,6 +1187,20 @@ tr.selected { background: var(--grid); font-weight: 600; }
       box.appendChild(el("div", { class: "small" }, "No posts saved for this game yet. They appear here after the Reddit and YouTube collectors run."));
     }
     if (DATA.synthetic && g.ev) box.appendChild(el("div", { class: "small" }, "These are placeholders: the synthetic run has no real posts, so there are no links yet."));
+
+    // 5. every comment and Short that named him, toned or not
+    if (g.named) {
+      sec(box, `Every time he was named (${g.named})`);
+      const wrap = el("div"), key = `${g.pid}|${state.season}|${g.week}`;
+      if (state.named && state.named.key === key) namedList(g, wrap, state.named);
+      else {
+        const b = el("button", { type: "button" }, `Show all ${g.named} comments and Shorts`);
+        b.addEventListener("click", e => { e.stopPropagation(); state.named = { key, filter: "all", shown: NAMED_PAGE }; namedList(g, wrap, state.named); });
+        wrap.appendChild(b);
+        wrap.appendChild(el("div", { class: "small" }, "Toned or not, each marked positive, critical or no clear tone toward him."));
+      }
+      box.appendChild(wrap);
+    }
 
     // 6. sources: links to the real data behind this game
     sec(box, "Sources");

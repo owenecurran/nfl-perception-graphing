@@ -23,8 +23,8 @@ def export_notebook_table(pg):
     from src.models import FEATURE_GROUPS, PERCEPTION_CONTEXT
     cols = (["player_id", "player_display_name", "position", "team", "season", "week", "game_id"]
             + FEATURE_GROUPS["all"] + PERCEPTION_CONTEXT
-            + ["wiki_spike", "reddit_spike", "yt_spike", "spike", "n_positive", "n_critical",
-               "n_toned", "net_tone", "label"])
+            + ["wiki_spike", "reddit_spike", "yt_spike", "spike", "n_tone_items", "n_positive",
+               "n_critical", "n_toned", "net_tone", "label"])
     pg[[c for c in dict.fromkeys(cols) if c in pg.columns]].to_parquet(NOTEBOOK_TABLE, index=False)
     print(f"    notebook table written to {NOTEBOOK_TABLE}")
 

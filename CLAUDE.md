@@ -71,19 +71,35 @@ Figures 1-4 (the pipeline's model results) are then not used in the report.
   (epochs 2-14). With square-root weights the MLP and logistic regression are about level on
   validation. **The pipeline (`src/models.py`) still uses full balancing**; switching it would
   likely raise its scores the same way (not done: its model results aren't used in the report).
-- **Data:** `notebook/model_table.parquet` (ids, every model input, the label parts; 78 columns),
-  written by `run_pipeline.py` on real runs only (`export_notebook_table`; scratch trials and
-  synthetic runs don't write it). Until the final run it holds the Dec 7 dress-rehearsal data.
+- **Data:** `notebook/model_table.parquet` (ids, every model input, the label parts; 79 columns
+  since Dec 16, when `n_tone_items` = comments + titles naming him was added for the verdict
+  label), written by `run_pipeline.py` on real runs only (`export_notebook_table`; scratch trials
+  and synthetic runs don't write it). It holds the final Dec 15 data (re-exported Dec 16 from
+  `labeled.parquet`; the other 78 columns checked identical).
 - Also in it: the label rebuilt from its parts (matches 100%), class balance, a correlation
   heatmap, a player-clustered bootstrap for the key differences, and a node diagram of the net.
 - **Two labels since Dec 15 (Owen's choice: "add tone-only label", not replace).** Every
   modelling cell loops over `tasks = {"reaction": "label", "verdict": "verdict"}`; results are
   keyed `(task, group)` / `(task, model, group)`; the reaction label runs first, so its numbers
   are what a reaction-only run gives. **Verdict label** = built in the notebook from
-  `n_toned`/`net_tone` (not in `labels.py` or the pipeline): 1 favorable / 2 unfavorable when 3+
-  toned items lean past ±0.2, spike or not; 0 none otherwise; no game dropped. Final data: 6,115
-  favorable, 3,080 unfavorable, 24,533 none (reaction label: 1,880 / 763 / 27,589, 3,496
-  dropped). Why: 6,260 reaction-"none" games already have a clear tone, so the spike rule, not
+  `n_tone_items`/`n_toned`/`net_tone` (not in `labels.py` or the pipeline): 1 favorable / 2
+  unfavorable when 3+ toned items lean past ±0.2, spike or not; 0 none otherwise; **left out
+  when he was named fewer than 3 times in total** (Dec 16, Owen's choice: 16,763 of the 24,533
+  old "none" games were players almost nobody talked about, mostly backups, median 1.5 PPR, so
+  "none" mostly meant "no talk"). Final data: 6,115 favorable, 3,080 unfavorable, 7,770 none,
+  16,763 left out (train 8,647 / val 2,993 / test 5,325; test 45% none). Reaction label:
+  1,880 / 763 / 27,589, 3,496 dropped.
+  - **Notebook test results with that verdict (Dec 16, scratch run of the whole notebook):**
+    macro-F1 reaction MLP all 0.582 / fantasy 0.574 / efficiency 0.543, LR 0.571 / 0.559 /
+    0.529 (baseline 0.316); verdict MLP 0.542 / 0.541 / 0.539, LR 0.533 / 0.532 / 0.520
+    (baseline 0.207). Bootstrap: reaction fantasy > efficiency for both models (+0.03); verdict
+    fantasy vs efficiency not significant; MLP > LR significant only for reaction fantasy and
+    efficiency and verdict efficiency.
+  - **Checked Dec 16: a lower per-comment tone cut doesn't shrink "none".** Scratch re-score of
+    every saved comment-player pair (matched the saved counts 100% at 0.3): at a 0.1 cut 60% of
+    mentions get a tone instead of 51%, but the verdict stays 72% none (was 73%) and the
+    reaction label 91%, because the extra weak calls point both ways (more mixed games). Hand
+    labels: no gain on half A. `COMMENT_TONE_CUT` stays 0.3. Why: 6,260 reaction-"none" games already have a clear tone, so the spike rule, not
   missing data, makes most games "none". Caveat: no "vs. his own usual attention", so famous
   players reach 3 toned items more easily. The pipeline's figures (Q1 lines, reaction duration,
   explorer colors) still use the reaction label.
@@ -200,6 +216,14 @@ python tone_check.py make|label|score                 # hand-label check of comm
   - his lines with over/under and the biggest swing highlighted
   - reaction explanation: attention vs. his previous games, how many posts named him, how many
     read as critical or positive toward him, and the net tone; then the top 5 posts/videos
+  - **every time he was named (Dec 16):** a button opens every Reddit post-game comment and
+    YouTube Short (7-day window) naming him, toned or not, each with a positive / critical / no
+    clear tone chip, its tone score, points or views and a link. Filter by tone, 100 at a time,
+    Reddit first (most points), then Shorts (most views). Data: one file per player,
+    `named/<player_id>.js` next to the page (`docs/named/` on Pages, 1,119 files, 12.8 MB),
+    loaded by a script tag on first use (works from disk too). Ids and numbers only, no text,
+    in both builds. Counts match `reddit_mentions` / `yt_count` exactly; in 317 games whose
+    Reddit wasn't counted for the label (missing thread) the list says so.
   - source links: PFR box score, ESPN recap and play-by-play, PFR game log, ESPN player page,
     Wikipedia pageviews, Reddit threads
 - **`--site` build:** leaves out copied Reddit/YouTube text and keeps the links (YouTube API policy).
@@ -281,6 +305,9 @@ Everything runs on Owen's desktop
     since Dec 4; `labels.py` needs it to spot empty threads).
   - `reddit_mentions.parquet`: counts per player, game and thread.
   - `reddit_comments.parquet`: the toned comments, used as evidence.
+  - `reddit_named.parquet` (Dec 16): every comment-player mention, toned or not (447,799 rows,
+    ids, points, tone score and flags, no text), written by any run or recount. Used only by the
+    explorer's "every time he was named" list; its counts equal `reddit_mentions` exactly.
   - Because the raw comments are saved, matcher or tone-word edits only need `reddit-recount`
     (offline, minutes).
 - **Failures:**
@@ -701,6 +728,12 @@ Everything runs on Owen's desktop
    Shorts, recount of all 1,552 games). Then added (not in that run): Figures 14-15 rendered
    standalone, the verdict label in the notebook. `run_pipeline.py` now also runs
    `judged_harsher`; a rerun isn't needed for the poster.
+11. **Dec 16:** verdict label leaves out games named fewer than 3 times (notebook cells 5, 7, 10,
+   21; `n_tone_items` added to the notebook table); `reddit-recount` re-run to write
+   `reddit_named.parquet` (the other three Reddit files came out identical apart from row order;
+   backup in `data/perception/backup_dec16/`); explorer rebuilt with the full named lists.
+   Owen still needs to run the notebook in VS Code and commit it with its outputs, plus
+   `docs/` (including the new `docs/named/`).
 
 ## Conventions
 - **Synthetic outputs are format tests only.** Never report them. Q6 and the impact model use
